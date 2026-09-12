@@ -43,6 +43,13 @@ func (h *InMemoryHub) Unsubscribe(userID string, connID int64) {
 	}
 }
 
+// Count returns the number of connections currently subscribed for userID.
+func (h *InMemoryHub) Count(userID string) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.subs[userID])
+}
+
 func (h *InMemoryHub) Broadcast(userID string, seq int64) {
 	h.mu.RLock()
 	conns := h.subs[userID]

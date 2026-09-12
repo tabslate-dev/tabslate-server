@@ -1,11 +1,35 @@
 services:
   api:
     image: ghcr.io/tabslate-dev/tabslate-server:latest
-    ports:
-      - "8080:8080"
     env_file:
       - .env
     environment:
       - PORT=8080
       - GIN_MODE=release
     restart: unless-stopped
+    expose:
+      - "8080"
+
+  # Terminates TLS for the api service and obtains/renews a certificate
+  # automatically via Let's Encrypt. Requires DOMAIN in .env to point at a
+  # public DNS A/AAAA record for this host. api itself is not published to
+  # the host — only reachable through Caddy — so there is no way to hit it
+  # over plaintext HTTP from outside this compose network.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -71,6 +71,14 @@ func (h *RedisHub) readFromRedis(userID string, ps *redis.PubSub) {
 	}
 }
 
+// Count returns the number of connections currently subscribed for userID on
+// this instance only — it does not aggregate across other instances.
+func (h *RedisHub) Count(userID string) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.subs[userID])
+}
+
 // Broadcast publishes seq to Redis. readFromRedis handles local fan-out so that
 // all instances (including this one) receive the event exactly once.
 func (h *RedisHub) Broadcast(userID string, seq int64) {

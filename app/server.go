@@ -10,6 +10,7 @@ import (
 
 	"github.com/TabSlate-dev/TabSlate-server/billing"
 	"github.com/TabSlate-dev/TabSlate-server/db"
+	"github.com/TabSlate-dev/TabSlate-server/internal/authstate"
 	"github.com/TabSlate-dev/TabSlate-server/internal/captcha"
 	"github.com/TabSlate-dev/TabSlate-server/internal/handler"
 	"github.com/TabSlate-dev/TabSlate-server/internal/infra"
@@ -90,6 +91,10 @@ func New(cfg *Config, database *db.DB, bp billing.Provider, ctx context.Context)
 	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		log.Fatalf("router: SetTrustedProxies: %v", err)
 	}
+	// Default cap for every request body; routes that need something
+	// tighter (sync push, preferences) wrap the body reader again with a
+	// smaller limit further down the chain.
+	r.Use(middleware.MaxBodySize(1 << 20))
 
 	s := &Server{
 		cfg:          cfg,
@@ -169,7 +174,17 @@ func (s *Server) Run() {
 		log.Fatalf("listen: %v", err)
 	}
 
-	httpSrv := &http.Server{Handler: s.router}
+	httpSrv := &http.Server{
+		Handler: s.router,
+		// Bounds slow-header and slow-body attacks. WriteTimeout is
+		// deliberately left unset (0): it would apply to the whole
+		// connection lifetime, including the long-lived SSE stream at
+		// GET /sync/stream, and cut it off after the timeout even while
+		// actively used.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	log.Printf("TabSlate server listening on %s", addr)
 
 	go func() {
@@ -205,6 +220,7 @@ func (s *Server) setupCORS() {
 }
 
 func (s *Server) setupRoutes() {
+	sessions := authstate.New(s.db, s.infra.Cache)
 	authH := handler.NewAuthHandler(s.db, s.cfg.JWTSecret, s.billing, s.captcha, s.mailer,
 		s.infra.Limiter, s.infra.Cache,
 		s.cfg.RegisterCaptchaThreshold, s.cfg.RegisterCaptchaWindow,
@@ -245,58 +261,75 @@ func (s *Server) setupRoutes() {
 
 	// ── Protected routes ──────────────────────────────────────────────────────
 	api := s.router.Group("/")
-	api.Use(middleware.Auth(s.cfg.JWTSecret))
+	api.Use(middleware.Auth(s.cfg.JWTSecret, sessions))
 	{
+		// Exempt from RequireVerified: an unverified account must still be
+		// able to check its own status and remove itself.
 		api.GET("/auth/me", authH.Me)
-
-		api.GET("/preferences", prefH.Get)
-		api.PUT("/preferences", prefH.Update)
-
-		api.GET("/workspaces", wsH.List)
-		api.POST("/workspaces", wsH.Create)
-		api.PUT("/workspaces/:id", wsH.Update)
-		api.DELETE("/workspaces/:id", wsH.Delete)
-		api.POST("/workspaces/:id/restore", wsH.Restore)
-		api.DELETE("/workspaces/:id/permanent", wsH.PermanentlyDelete)
-
-		api.GET("/collections", colH.List)
-		api.POST("/collections", colH.Create)
-		api.PUT("/collections/:id", colH.Update)
-		api.DELETE("/collections/:id", colH.Delete)
-
-		api.GET("/bookmarks", bmH.List)
-		api.POST("/bookmarks", bmH.Create)
-		api.PUT("/bookmarks/:id", bmH.Update)
-		api.DELETE("/bookmarks/:id", bmH.Delete)
-
-		api.GET("/search", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitSearch, s.cfg.RateLimitSearchWindow), searchH.Search)
-
-		api.GET("/tags", tagH.List)
-		api.POST("/tags", tagH.Create)
-		api.PUT("/tags/:id", tagH.Update)
-		api.DELETE("/tags/:id", tagH.Delete)
-
-		api.POST("/auth/sse-token", authH.IssueSSEToken)
 		api.POST("/auth/delete-account",
 			middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow),
 			authH.DeleteAccount,
 		)
 
-		api.POST("/sync/push", func(c *gin.Context) {
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 512*1024)
-			c.Next()
-		}, middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitSyncPush, s.cfg.RateLimitSyncPushWindow), syncH.Push)
-		api.GET("/sync/pull", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitSyncPull, s.cfg.RateLimitSyncPullWindow), syncH.Pull)
-
-		// Billing — behaviour varies by provider (OSS vs Cloud)
-		bill := api.Group("/api")
+		// ── Verified-only routes ────────────────────────────────────────────────
+		// Registration issues real tokens before email ownership is proven
+		// (or immediately, when no mail provider is configured); this gate
+		// keeps an unverified account from using the data-plane APIs with
+		// those tokens.
+		verified := api.Group("/")
+		verified.Use(middleware.RequireVerified())
 		{
-			bill.GET("/plan", billH.GetPlan)
-			bill.GET("/subscription", billH.GetSubscription)
-			bill.GET("/limits", billH.GetLimits)
-			bill.POST("/checkout", billH.CreateCheckout)
-			bill.GET("/invoices", billH.ListInvoices)
-			bill.DELETE("/subscription", billH.CancelSubscription)
+			verified.GET("/preferences", prefH.Get)
+			verified.PUT("/preferences", prefH.Update)
+
+			verified.GET("/workspaces", wsH.List)
+			verified.POST("/workspaces", wsH.Create)
+			verified.PUT("/workspaces/:id", wsH.Update)
+			verified.DELETE("/workspaces/:id", wsH.Delete)
+			verified.POST("/workspaces/:id/restore", wsH.Restore)
+			verified.DELETE("/workspaces/:id/permanent", wsH.PermanentlyDelete)
+
+			verified.GET("/collections", colH.List)
+			verified.POST("/collections", colH.Create)
+			verified.PUT("/collections/:id", colH.Update)
+			verified.DELETE("/collections/:id", colH.Delete)
+
+			verified.GET("/bookmarks", bmH.List)
+			verified.POST("/bookmarks", bmH.Create)
+			verified.PUT("/bookmarks/:id", bmH.Update)
+			verified.DELETE("/bookmarks/:id", bmH.Delete)
+
+			verified.GET("/search", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitSearch, s.cfg.RateLimitSearchWindow), searchH.Search)
+
+			verified.GET("/tags", tagH.List)
+			verified.POST("/tags", tagH.Create)
+			verified.PUT("/tags/:id", tagH.Update)
+			verified.DELETE("/tags/:id", tagH.Delete)
+
+			// Rate-limited per user (not just per IP): each token allows
+			// opening one SSE stream, so bounding issuance rate also bounds
+			// how fast one account can accumulate active streams.
+			verified.POST("/auth/sse-token",
+				middleware.RateLimitByUser(s.infra.Limiter, 30, 5*time.Minute),
+				authH.IssueSSEToken,
+			)
+
+			verified.POST("/sync/push", func(c *gin.Context) {
+				c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 512*1024)
+				c.Next()
+			}, middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitSyncPush, s.cfg.RateLimitSyncPushWindow), syncH.Push)
+			verified.GET("/sync/pull", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitSyncPull, s.cfg.RateLimitSyncPullWindow), syncH.Pull)
+
+			// Billing — behaviour varies by provider (OSS vs Cloud)
+			bill := verified.Group("/api")
+			{
+				bill.GET("/plan", billH.GetPlan)
+				bill.GET("/subscription", billH.GetSubscription)
+				bill.GET("/limits", billH.GetLimits)
+				bill.POST("/checkout", billH.CreateCheckout)
+				bill.GET("/invoices", billH.ListInvoices)
+				bill.DELETE("/subscription", billH.CancelSubscription)
+			}
 		}
 	}
 }

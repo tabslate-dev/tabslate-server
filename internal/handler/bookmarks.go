@@ -13,6 +13,7 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/internal/search"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type BookmarkHandler struct {
@@ -87,17 +88,6 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
 		return
 	}
-	if limits.MaxBookmarks != -1 {
-		var count int
-		if err := h.db.QueryRow(ctx, `SELECT COUNT(*) FROM bookmarks WHERE user_id = $1 AND is_trashed < 2`, userID).Scan(&count); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
-			return
-		}
-		if count >= limits.MaxBookmarks {
-			c.JSON(http.StatusForbidden, gin.H{"error": "bookmark limit reached", "code": "quota_exceeded"})
-			return
-		}
-	}
 
 	var req model.BookmarkRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -108,12 +98,28 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 	id := uuid.NewString()
 	now := time.Now().UnixMilli()
 
-	tx, err := h.db.Begin(ctx)
+	// See the analogous comment in workspaces.go Create: Serializable
+	// isolation plus checking quota inside this same transaction (instead
+	// of before it) closes the race where two concurrent creates both
+	// observe a below-limit count before either commits.
+	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tx begin failed"})
 		return
 	}
 	defer tx.Rollback(ctx)
+
+	if limits.MaxBookmarks != -1 {
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM bookmarks WHERE user_id = $1 AND is_trashed < 2`, userID).Scan(&count); err != nil {
+			respondSyncDatabaseError(c, "bookmark quota check", userID, []string{id}, err)
+			return
+		}
+		if count >= limits.MaxBookmarks {
+			c.JSON(http.StatusForbidden, gin.H{"error": "bookmark limit reached", "code": "quota_exceeded"})
+			return
+		}
+	}
 
 	seq, err := incrementSeq(ctx, tx, userID)
 	if err != nil {
@@ -135,7 +141,7 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 			req.Description, req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now,
 		)
 		if execErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create bookmark"})
+			respondSyncDatabaseError(c, "bookmark insert", userID, []string{id}, execErr)
 			return
 		}
 		rowsAffected = tag.RowsAffected()
@@ -151,7 +157,7 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 			req.Description, req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now,
 		)
 		if execErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create bookmark"})
+			respondSyncDatabaseError(c, "bookmark insert", userID, []string{id}, execErr)
 			return
 		}
 		rowsAffected = tag.RowsAffected()
@@ -162,7 +168,7 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed"})
+		respondSyncDatabaseError(c, "bookmark create commit", userID, []string{id}, err)
 		return
 	}
 

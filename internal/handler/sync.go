@@ -454,6 +454,33 @@ func (h *SyncHandler) Push(c *gin.Context) {
 		}
 	}
 
+	tagQuota := newRetainedQuota(limits.MaxTags)
+	if limits.MaxTags != -1 && len(req.Entities.Tags) > 0 {
+		rows, err := tx.Query(ctx,
+			`SELECT id, updated_at FROM tags WHERE user_id = $1 AND deleted_at IS NULL`, userID)
+		if err != nil {
+			respondSyncDatabaseError(c, "tag quota query", userID, tagIDs, err)
+			return
+		}
+		for rows.Next() {
+			var (
+				id        string
+				updatedAt int64
+			)
+			if err := rows.Scan(&id, &updatedAt); err != nil {
+				rows.Close()
+				respondSyncDatabaseError(c, "tag quota scan", userID, tagIDs, err)
+				return
+			}
+			tagQuota.AddRetained(id, updatedAt)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			respondSyncDatabaseError(c, "tag quota iteration", userID, tagIDs, err)
+			return
+		}
+	}
+
 	// ── Workspaces ────────────────────────────────────────────────────────────
 	var wsUpserts []model.SyncWorkspaceMutation
 	legacyDeletedWorkspaceIDs := []string{}
@@ -643,6 +670,17 @@ func (h *SyncHandler) Push(c *gin.Context) {
 	// ── Collections ───────────────────────────────────────────────────────────
 	var colUpserts []model.Collection
 	for _, col := range req.Entities.Collections {
+		// Reject any lifecycle value outside the tri-state enum up front.
+		// An admitted out-of-range value (e.g. 3) would be treated as
+		// "retained" by the quota check below (only IsDeleted == 2 counts as
+		// terminal) yet excluded from every future quota baseline and from
+		// cleanup (both filter on < 2 or exact 1/2), letting it accumulate
+		// storage across repeated pushes without ever counting against the
+		// plan limit or being reclaimed.
+		if col.IsDeleted < 0 || col.IsDeleted > 2 {
+			rejected = append(rejected, model.Rejected{ID: col.ID, Reason: "invalid_state", Type: "collection"})
+			continue
+		}
 		// classifyParentRejection below only validates the incoming target
 		// Workspace. Without an explicit check here, a Collection currently
 		// stored under a retained/purged Workspace could be "rescued" by
@@ -764,6 +802,10 @@ func (h *SyncHandler) Push(c *gin.Context) {
 	// ── Bookmarks ─────────────────────────────────────────────────────────────
 	var bookmarkUpserts []model.Bookmark
 	for _, bookmark := range req.Entities.Bookmarks {
+		if bookmark.IsTrashed < 0 || bookmark.IsTrashed > 2 {
+			rejected = append(rejected, model.Rejected{ID: bookmark.ID, Reason: "invalid_state", Type: "bookmark"})
+			continue
+		}
 		if dependency := classifyParentRejection(
 			bookmark.ID, "bookmark", bookmark.CollectionID, "collection", true,
 			ownedCollectionIDs, acceptedCollectionIDs, unavailableCollectionIDs,
@@ -830,9 +872,17 @@ func (h *SyncHandler) Push(c *gin.Context) {
 	}
 
 	// ── Tags ──────────────────────────────────────────────────────────────────
-	if len(req.Entities.Tags) > 0 {
+	var tagUpserts []model.Tag
+	for _, t := range req.Entities.Tags {
+		if !tagQuota.Admit(t.ID, t.DeletedAt != nil, now) {
+			rejected = append(rejected, model.Rejected{ID: t.ID, Reason: "quota_exceeded", Type: "tag"})
+			continue
+		}
+		tagUpserts = append(tagUpserts, t)
+	}
+	if len(tagUpserts) > 0 {
 		batch := &pgx.Batch{}
-		for _, t := range req.Entities.Tags {
+		for _, t := range tagUpserts {
 			batch.Queue(`
 				INSERT INTO tags (id, user_id, name, color, seq, deleted_at, updated_at)
 				VALUES ($1,$2,$3,$4,$5,$6,$7)
@@ -842,7 +892,7 @@ func (h *SyncHandler) Push(c *gin.Context) {
 				t.ID, userID, t.Name, t.Color, seq, t.DeletedAt, now)
 		}
 		br := tx.SendBatch(ctx, batch)
-		for _, t := range req.Entities.Tags {
+		for _, t := range tagUpserts {
 			ct, err := br.Exec()
 			if err != nil {
 				br.Close()
@@ -862,6 +912,10 @@ func (h *SyncHandler) Push(c *gin.Context) {
 	// ── Groups ────────────────────────────────────────────────────────────────
 	var groupUpserts []model.Group
 	for _, g := range req.Entities.Groups {
+		if g.IsDeleted < 0 || g.IsDeleted > 2 {
+			rejected = append(rejected, model.Rejected{ID: g.ID, Reason: "invalid_state", Type: "saved_group"})
+			continue
+		}
 		// See the analogous Collection check above: reject a reparent away
 		// from the Group's CURRENTLY stored parent when that parent is
 		// retained/purged, rather than only validating the incoming target.

@@ -15,6 +15,7 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/billing"
 	"github.com/TabSlate-dev/TabSlate-server/db"
 	"github.com/TabSlate-dev/TabSlate-server/internal/auth"
+	"github.com/TabSlate-dev/TabSlate-server/internal/authstate"
 	"github.com/TabSlate-dev/TabSlate-server/internal/captcha"
 	"github.com/TabSlate-dev/TabSlate-server/internal/mailer"
 	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
@@ -42,13 +43,14 @@ const (
 )
 
 type AuthHandler struct {
-	db      *db.DB
-	secret  string
-	billing billing.Provider
-	captcha *captcha.Verifier
-	mailer  *mailer.Mailer
-	limiter ratelimit.Limiter
-	cache   store.Cache
+	db        *db.DB
+	secret    string
+	billing   billing.Provider
+	captcha   *captcha.Verifier
+	mailer    *mailer.Mailer
+	limiter   ratelimit.Limiter
+	cache     store.Cache
+	authstate *authstate.Store
 
 	registrationOpen bool
 
@@ -85,6 +87,7 @@ func NewAuthHandler(
 		mailer:                   m,
 		limiter:                  l,
 		cache:                    cache,
+		authstate:                authstate.New(d, cache),
 		registrationOpen:         registrationOpen,
 		registerCaptchaThreshold: registerThreshold,
 		registerCaptchaWindow:    registerWindow,
@@ -135,13 +138,6 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	if il, ok := h.billing.(billing.InstanceLimiter); ok {
-		if err := il.CheckRegistrationAllowed(ctx); err != nil {
-			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-			return
-		}
-	}
-
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash password"})
@@ -167,11 +163,47 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		otpLastSentAt = now
 	}
 
-	if _, err := h.db.Exec(ctx,
-		`INSERT INTO users (id, name, email, password_hash, is_verified, verification_token, verification_expires_at, otp_last_sent_at, created_at, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		userID, req.Name, req.Email, hash, isVerified, otpHash, otpExpires, otpLastSentAt, now, now,
-	); err != nil {
+	insertUser := func(execer refreshTokenStore) error {
+		_, err := execer.Exec(ctx,
+			`INSERT INTO users (id, name, email, password_hash, is_verified, verification_token, verification_expires_at, otp_last_sent_at, created_at, updated_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			userID, req.Name, req.Email, hash, isVerified, otpHash, otpExpires, otpLastSentAt, now, now,
+		)
+		return err
+	}
+
+	if il, ok := h.billing.(billing.InstanceLimiter); ok {
+		// A Postgres advisory lock serializes the capacity check against the
+		// insert across every concurrent registration (and every server
+		// instance), closing the race where two requests both observe a
+		// verified-user count under the limit before either commits.
+		// CheckRegistrationAllowed queries through the pool rather than this
+		// tx, but since it only runs once the lock is held, it is guaranteed
+		// to see every previously committed registration.
+		tx, err := h.db.Begin(ctx)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+			return
+		}
+		defer tx.Rollback(ctx)
+
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('tabslate:register_limit'))`); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+			return
+		}
+		if err := il.CheckRegistrationAllowed(ctx); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if err := insertUser(tx); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+			return
+		}
+	} else if err := insertUser(h.db); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
 		return
 	}
@@ -313,13 +345,27 @@ func (h *AuthHandler) VerifyEmail(c *gin.Context) {
 	ctx := c.Request.Context()
 	now := time.Now().Unix()
 
+	// The whole check-then-update sequence runs against a row locked with
+	// FOR UPDATE so that concurrent submissions for the same email are
+	// serialized rather than racing on the same in-memory attempts/hash
+	// values — otherwise parallel guesses can all read the same attempt
+	// count and each independently write the same increment, losing
+	// failures, or all observe a still-valid hash and each "succeed".
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify email"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
 	// Fetch the unverified user's OTP state (regardless of code correctness).
 	var userID, name, storedHash string
 	var otpExpires, attempts int64
-	err := h.db.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`SELECT id, name, COALESCE(verification_token,''), COALESCE(verification_expires_at,0), verification_attempts
 		 FROM users
-		 WHERE email = $1 AND is_verified = FALSE`,
+		 WHERE email = $1 AND is_verified = FALSE
+		 FOR UPDATE`,
 		req.Email,
 	).Scan(&userID, &name, &storedHash, &otpExpires, &attempts)
 	if err != nil || storedHash == "" {
@@ -343,26 +389,56 @@ func (h *AuthHandler) VerifyEmail(c *gin.Context) {
 	if hashOTP(req.Code) != storedHash {
 		newAttempts := attempts + 1
 		if newAttempts >= otpMaxAttempts {
-			h.db.Exec(ctx,
+			tx.Exec(ctx,
 				`UPDATE users SET verification_token = NULL, verification_expires_at = NULL, verification_attempts = 0, updated_at = $1 WHERE id = $2`,
 				now, userID,
 			)
+			if err := tx.Commit(ctx); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify email"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "too many failed attempts, please request a new code"})
 		} else {
-			h.db.Exec(ctx,
+			tx.Exec(ctx,
 				`UPDATE users SET verification_attempts = $1, updated_at = $2 WHERE id = $3`,
 				newAttempts, now, userID,
 			)
+			if err := tx.Commit(ctx); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify email"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid verification code"})
 		}
 		return
 	}
 
+	// Re-check the instance capacity here, not just at registration time:
+	// otherwise an attacker can pre-register more unverified accounts than
+	// the instance allows and then verify them all, since unverified rows
+	// don't count toward the limit. The OTP state is left intact so the
+	// user can retry once a slot frees up. The same advisory lock used by
+	// Register serializes this count against concurrent verifications of
+	// *other* emails too — the FOR UPDATE above only locks this one row.
+	if il, ok := h.billing.(billing.InstanceLimiter); ok {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('tabslate:register_limit'))`); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify email"})
+			return
+		}
+		if err := il.CheckRegistrationAllowed(ctx); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
 	// Correct — mark verified and clear OTP state.
-	if _, err := h.db.Exec(ctx,
+	if _, err := tx.Exec(ctx,
 		`UPDATE users SET is_verified = TRUE, verification_token = NULL, verification_expires_at = NULL, verification_attempts = 0, updated_at = $1 WHERE id = $2`,
 		now, userID,
 	); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify email"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify email"})
 		return
 	}
@@ -400,34 +476,28 @@ func (h *AuthHandler) ResendVerification(c *gin.Context) {
 	err := h.db.QueryRow(ctx,
 		`SELECT id, name, is_verified, COALESCE(otp_last_sent_at, 0) FROM users WHERE email = $1`, req.Email,
 	).Scan(&userID, &name, &isVerified, &lastSentAt)
-	if err != nil || isVerified {
-		h.recordOTPIPRequest(ctx, ip)
-		c.JSON(http.StatusOK, gin.H{"message": "if the email is registered and unverified, a new code has been sent"})
-		return
-	}
-
-	// ── Per-email cooldown check ──────────────────────────────────────────────
-	if wait := int64(otpEmailCooldown.Seconds()) - (time.Now().Unix() - lastSentAt); wait > 0 {
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error":       "please wait before requesting another code",
-			"retry_after": wait,
-		})
-		return
-	}
-
-	otp := generateOTP()
-	otpHash := hashOTP(otp)
-	otpExpires := time.Now().Add(otpTTL).Unix()
-	now := time.Now().Unix()
-
-	h.db.Exec(ctx,
-		`UPDATE users SET verification_token = $1, verification_expires_at = $2, otp_last_sent_at = $3, verification_attempts = 0, updated_at = $3 WHERE id = $4`,
-		otpHash, otpExpires, now, userID,
-	)
 	h.recordOTPIPRequest(ctx, ip)
 
-	lang := parseLang(c.GetHeader("Accept-Language"))
-	go h.sendOTPEmail(req.Email, name, otp, "verify", lang)
+	// The response is identical regardless of why no email was sent — unknown
+	// address, already verified, or still within the per-email cooldown —
+	// otherwise a two-request probe could distinguish a registered address
+	// from an unregistered one by whether the second request comes back 429.
+	if err == nil && !isVerified {
+		if wait := int64(otpEmailCooldown.Seconds()) - (time.Now().Unix() - lastSentAt); wait <= 0 {
+			otp := generateOTP()
+			otpHash := hashOTP(otp)
+			otpExpires := time.Now().Add(otpTTL).Unix()
+			now := time.Now().Unix()
+
+			h.db.Exec(ctx,
+				`UPDATE users SET verification_token = $1, verification_expires_at = $2, otp_last_sent_at = $3, verification_attempts = 0, updated_at = $3 WHERE id = $4`,
+				otpHash, otpExpires, now, userID,
+			)
+
+			lang := parseLang(c.GetHeader("Accept-Language"))
+			go h.sendOTPEmail(req.Email, name, otp, "verify", lang)
+		}
+	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "if the email is registered and unverified, a new code has been sent"})
 }
@@ -459,35 +529,28 @@ func (h *AuthHandler) ForgotPassword(c *gin.Context) {
 	err := h.db.QueryRow(ctx,
 		`SELECT id, name, COALESCE(otp_last_sent_at, 0) FROM users WHERE email = $1`, req.Email,
 	).Scan(&userID, &name, &lastSentAt)
-	if err != nil {
-		// Don't reveal whether the email exists — still record IP request.
-		h.recordOTPIPRequest(ctx, ip)
-		c.JSON(http.StatusOK, gin.H{"message": "if the email is registered, a reset code has been sent"})
-		return
-	}
-
-	// ── Per-email cooldown check ──────────────────────────────────────────────
-	if wait := int64(otpEmailCooldown.Seconds()) - (time.Now().Unix() - lastSentAt); wait > 0 {
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error":       "please wait before requesting another code",
-			"retry_after": wait,
-		})
-		return
-	}
-
-	otp := generateOTP()
-	otpHash := hashOTP(otp)
-	otpExpires := time.Now().Add(otpTTL).Unix()
-	now := time.Now().Unix()
-
-	h.db.Exec(ctx,
-		`UPDATE users SET reset_otp_hash = $1, reset_otp_expires_at = $2, otp_last_sent_at = $3, reset_attempts = 0, updated_at = $3 WHERE id = $4`,
-		otpHash, otpExpires, now, userID,
-	)
 	h.recordOTPIPRequest(ctx, ip)
 
-	lang := parseLang(c.GetHeader("Accept-Language"))
-	go h.sendOTPEmail(req.Email, name, otp, "reset", lang)
+	// The response is identical whether the email is unregistered or simply
+	// still within its per-email cooldown — otherwise a two-request probe
+	// could distinguish a registered address from an unregistered one by
+	// whether the second request comes back 429 with retry_after.
+	if err == nil {
+		if wait := int64(otpEmailCooldown.Seconds()) - (time.Now().Unix() - lastSentAt); wait <= 0 {
+			otp := generateOTP()
+			otpHash := hashOTP(otp)
+			otpExpires := time.Now().Add(otpTTL).Unix()
+			now := time.Now().Unix()
+
+			h.db.Exec(ctx,
+				`UPDATE users SET reset_otp_hash = $1, reset_otp_expires_at = $2, otp_last_sent_at = $3, reset_attempts = 0, updated_at = $3 WHERE id = $4`,
+				otpHash, otpExpires, now, userID,
+			)
+
+			lang := parseLang(c.GetHeader("Accept-Language"))
+			go h.sendOTPEmail(req.Email, name, otp, "reset", lang)
+		}
+	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "if the email is registered, a reset code has been sent"})
 }
@@ -515,12 +578,24 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 	ctx := c.Request.Context()
 	now := time.Now().Unix()
 
+	// Locked with FOR UPDATE for the same reason as VerifyEmail: without it,
+	// parallel guesses can all read the same attempt count and each
+	// independently write the same increment, losing failures, or all
+	// observe a still-valid hash and each "succeed".
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
 	// Fetch reset OTP state regardless of code correctness.
 	var userID, storedHash string
 	var otpExpires, attempts int64
-	err := h.db.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`SELECT id, COALESCE(reset_otp_hash,''), COALESCE(reset_otp_expires_at,0), reset_attempts
-		 FROM users WHERE email = $1`,
+		 FROM users WHERE email = $1
+		 FOR UPDATE`,
 		req.Email,
 	).Scan(&userID, &storedHash, &otpExpires, &attempts)
 	if err != nil || storedHash == "" {
@@ -541,16 +616,24 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 	if hashOTP(req.Code) != storedHash {
 		newAttempts := attempts + 1
 		if newAttempts >= otpMaxAttempts {
-			h.db.Exec(ctx,
+			tx.Exec(ctx,
 				`UPDATE users SET reset_otp_hash = NULL, reset_otp_expires_at = NULL, reset_attempts = 0, updated_at = $1 WHERE id = $2`,
 				now, userID,
 			)
+			if err := tx.Commit(ctx); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "too many failed attempts, please request a new code"})
 		} else {
-			h.db.Exec(ctx,
+			tx.Exec(ctx,
 				`UPDATE users SET reset_attempts = $1, updated_at = $2 WHERE id = $3`,
 				newAttempts, now, userID,
 			)
+			if err := tx.Commit(ctx); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid verification code"})
 		}
 		return
@@ -562,7 +645,7 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 		return
 	}
 
-	if _, err := h.db.Exec(ctx,
+	if _, err := tx.Exec(ctx,
 		`UPDATE users SET password_hash = $1, reset_otp_hash = NULL, reset_otp_expires_at = NULL, reset_attempts = 0, updated_at = $2 WHERE id = $3`,
 		newHash, now, userID,
 	); err != nil {
@@ -570,7 +653,20 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 		return
 	}
 
-	h.db.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID)
+	if _, err := tx.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+		return
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+		return
+	}
+
+	// A changed password must invalidate every access token issued before
+	// now, not just refresh tokens — otherwise a stolen access token keeps
+	// working for up to its remaining 7-day lifetime after the reset.
+	h.authstate.Revoke(ctx, userID)
 
 	c.JSON(http.StatusOK, gin.H{"message": "password reset successfully"})
 }
@@ -639,8 +735,18 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 func (h *AuthHandler) Logout(c *gin.Context) {
 	var req model.RefreshRequest
 	if err := c.ShouldBindJSON(&req); err == nil {
+		ctx := c.Request.Context()
 		tokenHash := auth.HashRefreshToken(req.RefreshToken)
-		h.db.Exec(c.Request.Context(), `DELETE FROM refresh_tokens WHERE token_hash = $1`, tokenHash)
+		var userID string
+		if err := h.db.QueryRow(ctx,
+			`DELETE FROM refresh_tokens WHERE token_hash = $1 RETURNING user_id`, tokenHash,
+		).Scan(&userID); err == nil {
+			// Also invalidate the still-unexpired access token: without this,
+			// logging out only stops future refreshes, and any access token
+			// issued during the session keeps working until its own 7-day
+			// expiry.
+			h.authstate.Revoke(ctx, userID)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -698,9 +804,11 @@ func (h *AuthHandler) DeleteAccount(c *gin.Context) {
 		return
 	}
 
-	// Revoke all server-side sessions so the user is forced to re-authenticate
-	// if they change their mind and want to log back in (which cancels deletion).
+	// Revoke all server-side sessions — including already-issued access
+	// tokens — so the user is forced to re-authenticate if they change their
+	// mind and want to log back in (which cancels deletion).
 	h.db.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID)
+	h.authstate.Revoke(ctx, userID)
 
 	executesAt := now + 30*24*60*60
 	lang := parseLang(c.GetHeader("Accept-Language"))

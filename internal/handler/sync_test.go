@@ -1624,3 +1624,60 @@ func assertEntityCount(t *testing.T, testDB *db.DB, query string, want int) {
 		t.Fatalf("entity count = %d, want %d", got, want)
 	}
 }
+
+// TestSyncPushRejectsOutOfRangeLifecycleStates covers the fix for a crafted
+// push writing a tri-state lifecycle column (is_deleted / is_trashed)
+// outside {0,1,2}: such a row previously slipped past the quota baseline
+// (which only excludes state 2) and cleanup (which only matches 1 or 2),
+// letting it accumulate storage across repeated pushes without ever
+// counting against the plan or being reclaimed.
+func TestSyncPushRejectsOutOfRangeLifecycleStates(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-invalid-state@example.com", password: "password123"})
+
+	recorder := pushSync(t, testDB, userID, syncTestLimits(), model.SyncPushEntities{
+		Collections: []model.Collection{{ID: "bad-collection", Name: "Ghost", IsDeleted: 3}},
+		Bookmarks:   []model.Bookmark{{ID: "bad-bookmark", Title: "Ghost", URL: "https://example.com", IsTrashed: 7}},
+		Groups:      []model.Group{{ID: "bad-group", Name: "Ghost", Color: "grey", IsDeleted: -1}},
+	})
+	assertSyncStatusOK(t, recorder)
+	response := decodeSyncPushResponse(t, recorder)
+	assertRejected(t, response, model.Rejected{ID: "bad-collection", Reason: "invalid_state", Type: "collection"})
+	assertRejected(t, response, model.Rejected{ID: "bad-bookmark", Reason: "invalid_state", Type: "bookmark"})
+	assertRejected(t, response, model.Rejected{ID: "bad-group", Reason: "invalid_state", Type: "saved_group"})
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM collections WHERE id = 'bad-collection'`, 0)
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM bookmarks WHERE id = 'bad-bookmark'`, 0)
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM groups WHERE id = 'bad-group'`, 0)
+}
+
+// TestSyncPushTagQuotaEnforced covers the fix for sync/push previously
+// having no MaxTags accounting at all, letting any authenticated account
+// create unlimited tags through the sync endpoint regardless of plan.
+func TestSyncPushTagQuotaEnforced(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-tag-quota@example.com", password: "password123"})
+
+	limits := syncTestLimits()
+	limits.MaxTags = 1
+
+	recorder := pushSync(t, testDB, userID, limits, model.SyncPushEntities{
+		Tags: []model.Tag{
+			{ID: "tag-1", Name: "First"},
+			{ID: "tag-2", Name: "Second"},
+		},
+	})
+	assertSyncStatusOK(t, recorder)
+	response := decodeSyncPushResponse(t, recorder)
+	assertRejected(t, response, model.Rejected{ID: "tag-2", Reason: "quota_exceeded", Type: "tag"})
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM tags WHERE deleted_at IS NULL AND user_id = '`+userID+`'`, 1)
+
+	// A second push must still see the first tag in its baseline and reject
+	// any further tag rather than losing track of it across requests.
+	secondRecorder := pushSync(t, testDB, userID, limits, model.SyncPushEntities{
+		Tags: []model.Tag{{ID: "tag-3", Name: "Third"}},
+	})
+	assertSyncStatusOK(t, secondRecorder)
+	assertRejected(t, decodeSyncPushResponse(t, secondRecorder), model.Rejected{
+		ID: "tag-3", Reason: "quota_exceeded", Type: "tag",
+	})
+}

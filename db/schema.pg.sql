@@ -235,3 +235,46 @@ ON CONFLICT (plan_code) DO NOTHING;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at             BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_requested_at     BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_reminder_sent_at BIGINT;
+
+-- Access-token revocation: tokens issued (iat) before this unix-second
+-- timestamp are rejected by middleware.Auth even if still cryptographically
+-- valid. Bumped on logout, password reset, and account-deletion scheduling.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_valid_after BIGINT NOT NULL DEFAULT 0;
+
+-- Sync lifecycle integrity: a crafted push could previously write tri-state
+-- lifecycle columns outside {0,1,2}, producing rows that neither counted
+-- against quota baselines (which filter state < 2) nor were ever cleaned up
+-- (which only matches state = 1 or = 2). Conservatively promote any such
+-- rows to the terminal state so they are captured by existing cleanup, then
+-- enforce the invariant going forward.
+UPDATE collections SET is_deleted = 2 WHERE is_deleted NOT IN (0, 1, 2);
+UPDATE bookmarks   SET is_trashed = 2 WHERE is_trashed NOT IN (0, 1, 2);
+UPDATE groups      SET is_deleted = 2 WHERE is_deleted NOT IN (0, 1, 2);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'collections_is_deleted_check'
+          AND conrelid = 'collections'::regclass
+    ) THEN
+        ALTER TABLE collections ADD CONSTRAINT collections_is_deleted_check
+        CHECK (is_deleted IN (0, 1, 2));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'bookmarks_is_trashed_check'
+          AND conrelid = 'bookmarks'::regclass
+    ) THEN
+        ALTER TABLE bookmarks ADD CONSTRAINT bookmarks_is_trashed_check
+        CHECK (is_trashed IN (0, 1, 2));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'groups_is_deleted_check'
+          AND conrelid = 'groups'::regclass
+    ) THEN
+        ALTER TABLE groups ADD CONSTRAINT groups_is_deleted_check
+        CHECK (is_deleted IN (0, 1, 2));
+    END IF;
+END $$;

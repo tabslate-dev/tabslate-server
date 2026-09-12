@@ -6,8 +6,14 @@ import (
 	"time"
 )
 
+// staleWindowAge bounds how long a sliding-window entry may sit idle before
+// the periodic sweep reclaims it. It must exceed every configured rate-limit
+// window in this application so an active key is never evicted mid-use.
+const staleWindowAge = time.Hour
+
 type windowEntry struct {
 	timestamps []int64 // UnixNano
+	lastAccess int64   // UnixNano, updated on every Allow call
 }
 
 type counterEntry struct {
@@ -18,16 +24,21 @@ type counterEntry struct {
 // InMemoryLimiter is a process-local Limiter. For multi-instance deployments
 // use RedisLimiter so rate-limit state is shared across instances.
 type InMemoryLimiter struct {
-	mu       sync.Mutex
-	windows  map[string]*windowEntry
-	counters map[string]*counterEntry
+	mu        sync.Mutex
+	windows   map[string]*windowEntry
+	counters  map[string]*counterEntry
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func NewInMemoryLimiter() *InMemoryLimiter {
-	return &InMemoryLimiter{
+	l := &InMemoryLimiter{
 		windows:  make(map[string]*windowEntry),
 		counters: make(map[string]*counterEntry),
+		done:     make(chan struct{}),
 	}
+	go l.sweep()
+	return l
 }
 
 func (l *InMemoryLimiter) Allow(_ context.Context, key string, limit int, window time.Duration) bool {
@@ -42,6 +53,7 @@ func (l *InMemoryLimiter) Allow(_ context.Context, key string, limit int, window
 		e = &windowEntry{}
 		l.windows[key] = e
 	}
+	e.lastAccess = now
 
 	// Drop timestamps outside the window.
 	valid := e.timestamps[:0]
@@ -86,8 +98,46 @@ func (l *InMemoryLimiter) GetCounter(_ context.Context, key string) (int64, erro
 
 	now := time.Now().UnixNano()
 	e, ok := l.counters[key]
-	if !ok || now > e.resetAt {
+	if !ok {
+		return 0, nil
+	}
+	if now > e.resetAt {
+		// Expired counters are never read again under normal use; reclaim
+		// the entry now instead of waiting for the periodic sweep so that
+		// attacker-generated keys (e.g. one per failed-login email) cannot
+		// accumulate for the lifetime of the process.
+		delete(l.counters, key)
 		return 0, nil
 	}
 	return e.count, nil
+}
+
+// Close stops the background sweep goroutine.
+func (l *InMemoryLimiter) Close() {
+	l.closeOnce.Do(func() { close(l.done) })
+}
+
+func (l *InMemoryLimiter) sweep() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.done:
+			return
+		case <-ticker.C:
+			now := time.Now().UnixNano()
+			l.mu.Lock()
+			for k, e := range l.counters {
+				if now > e.resetAt {
+					delete(l.counters, k)
+				}
+			}
+			for k, e := range l.windows {
+				if now-e.lastAccess > staleWindowAge.Nanoseconds() {
+					delete(l.windows, k)
+				}
+			}
+			l.mu.Unlock()
+		}
+	}
 }

@@ -14,15 +14,20 @@ go build -o tabslate-server ./cmd/server
 
 The easiest way to self-host TabSlate Server is using Docker Compose. The official image is automatically built and published to the GitHub Container Registry (`ghcr.io`).
 
-1. Download the `docker-compose.yml` and `.env.example` files:
+The bundled `docker-compose.yml` terminates TLS with [Caddy](https://caddyfile.com/) and obtains a certificate automatically via Let's Encrypt — the API itself is not published to the host, so it is never reachable over plaintext HTTP. This requires a domain name pointed at the server; if you have no domain and only need this reachable from a private network, put your own TLS-terminating reverse proxy in front of the `api` service instead (do not publish port 8080 directly to the public internet).
+
+1. Point a DNS A/AAAA record for your domain at this server.
+
+2. Download the `docker-compose.yml`, `Caddyfile`, and `.env.example` files:
    ```bash
    curl -O https://raw.githubusercontent.com/TabSlate-dev/TabSlate-server/main/docker-compose.yml
+   curl -O https://raw.githubusercontent.com/TabSlate-dev/TabSlate-server/main/Caddyfile
    curl -o .env https://raw.githubusercontent.com/TabSlate-dev/TabSlate-server/main/.env.example
    ```
 
-2. Edit the `.env` file and configure the environment variables (see [Dependencies & Environment Variables](#dependencies--environment-variables)).
+3. Edit the `.env` file: set `DOMAIN` to that hostname, and configure the remaining environment variables (see [Dependencies & Environment Variables](#dependencies--environment-variables)).
 
-3. Start the server:
+4. Start the stack:
    ```bash
    docker-compose up -d
    ```

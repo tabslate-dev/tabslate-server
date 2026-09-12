@@ -38,11 +38,12 @@ func New(redisURL string) (*Providers, func(), error) {
 		log.Println("infra: using in-memory providers (OSS mode)")
 		hub := pubsub.NewInMemoryHub()
 		cache := store.NewInMemoryCache()
-		cleanup := func() { hub.Close(); cache.Close() }
+		limiter := ratelimit.NewInMemoryLimiter()
+		cleanup := func() { hub.Close(); cache.Close(); limiter.Close() }
 		return &Providers{
 			Hub:     hub,
 			Cache:   cache,
-			Limiter: ratelimit.NewInMemoryLimiter(),
+			Limiter: limiter,
 		}, cleanup, nil
 	}
 

@@ -22,3 +22,19 @@ func RateLimitByIP(limiter ratelimit.Limiter, limit int, window time.Duration) g
 		c.Next()
 	}
 }
+
+// RateLimitByUser returns a Gin middleware that limits requests by
+// authenticated user ID. Must run after Auth. limit and window configure the
+// sliding-window threshold for this route group.
+func RateLimitByUser(limiter ratelimit.Limiter, limit int, window time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		key := "tabslate:ratelimit:" + c.FullPath() + ":" + UserID(c)
+		if !limiter.Allow(c.Request.Context(), key, limit, window) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"error": "too many requests, please try again later",
+			})
+			return
+		}
+		c.Next()
+	}
+}

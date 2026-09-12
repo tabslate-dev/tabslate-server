@@ -19,6 +19,7 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
 	"github.com/TabSlate-dev/TabSlate-server/internal/model"
 	"github.com/TabSlate-dev/TabSlate-server/internal/ratelimit"
+	"github.com/TabSlate-dev/TabSlate-server/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -426,7 +427,7 @@ func newAuthTestHandler(testDB *db.DB) *AuthHandler {
 		captcha.New("", ""),
 		mailer.New(mailer.Config{}),
 		ratelimit.NewInMemoryLimiter(),
-		nil,
+		store.NewInMemoryCache(),
 		3,
 		24*time.Hour,
 		5,

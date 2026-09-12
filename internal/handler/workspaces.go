@@ -11,6 +11,7 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type WorkspaceHandler struct {
@@ -67,17 +68,6 @@ func (h *WorkspaceHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
 		return
 	}
-	if limits.MaxWorkspaces != -1 {
-		var count int
-		if err := h.db.QueryRow(ctx, `SELECT COUNT(*) FROM workspaces WHERE user_id = $1 AND is_deleted < 2`, userID).Scan(&count); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
-			return
-		}
-		if count >= limits.MaxWorkspaces {
-			c.JSON(http.StatusForbidden, gin.H{"error": "workspace limit reached", "code": "quota_exceeded"})
-			return
-		}
-	}
 
 	var req model.WorkspaceRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -88,12 +78,29 @@ func (h *WorkspaceHandler) Create(c *gin.Context) {
 	id := uuid.NewString()
 	now := time.Now().UnixMilli()
 
-	tx, err := h.db.Begin(ctx)
+	// Serializable isolation, with the quota count moved inside the same
+	// transaction as the insert: at the default READ COMMITTED level, two
+	// concurrent creates can each see the same below-limit count before
+	// either commits and both succeed, exceeding the plan cap. Under
+	// Serializable, Postgres aborts one of them with 40001 instead.
+	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tx begin failed"})
 		return
 	}
 	defer tx.Rollback(ctx)
+
+	if limits.MaxWorkspaces != -1 {
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM workspaces WHERE user_id = $1 AND is_deleted < 2`, userID).Scan(&count); err != nil {
+			respondSyncDatabaseError(c, "workspace quota check", userID, []string{id}, err)
+			return
+		}
+		if count >= limits.MaxWorkspaces {
+			c.JSON(http.StatusForbidden, gin.H{"error": "workspace limit reached", "code": "quota_exceeded"})
+			return
+		}
+	}
 
 	seq, err := incrementSeq(ctx, tx, userID)
 	if err != nil {
@@ -106,12 +113,12 @@ func (h *WorkspaceHandler) Create(c *gin.Context) {
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)`,
 		id, userID, req.Name, req.Icon, req.Color, req.Position, seq, now,
 	); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create workspace"})
+		respondSyncDatabaseError(c, "workspace insert", userID, []string{id}, err)
 		return
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed"})
+		respondSyncDatabaseError(c, "workspace create commit", userID, []string{id}, err)
 		return
 	}
 

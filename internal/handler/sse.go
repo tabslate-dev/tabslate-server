@@ -10,6 +10,11 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/internal/store"
 )
 
+// maxStreamsPerUser bounds how many concurrent SSE connections a single
+// account may hold on one server instance, so that a malicious or buggy
+// client cannot exhaust sockets/goroutines by opening streams without limit.
+const maxStreamsPerUser = 8
+
 type SSEHandler struct {
 	hub   pubsub.Hub
 	cache store.Cache
@@ -40,6 +45,11 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 	userID := string(val)
 	// Consume: delete so it cannot be reused.
 	h.cache.Del(ctx, "tabslate:sse_token:"+token)
+
+	if h.hub.Count(userID) >= maxStreamsPerUser {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many active sync streams for this account"})
+		return
+	}
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)

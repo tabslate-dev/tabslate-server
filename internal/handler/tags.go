@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/TabSlate-dev/TabSlate-server/billing"
 	"github.com/TabSlate-dev/TabSlate-server/db"
 	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
@@ -56,17 +57,6 @@ func (h *TagHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
 		return
 	}
-	if limits.MaxTags != -1 {
-		var count int
-		if err := h.db.QueryRow(ctx, `SELECT COUNT(*) FROM tags WHERE user_id = $1 AND deleted_at IS NULL`, userID).Scan(&count); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
-			return
-		}
-		if count >= limits.MaxTags {
-			c.JSON(http.StatusForbidden, gin.H{"error": "tag limit reached", "code": "quota_exceeded"})
-			return
-		}
-	}
 
 	var req model.TagRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -76,12 +66,28 @@ func (h *TagHandler) Create(c *gin.Context) {
 
 	id := uuid.NewString()
 
-	tx, err := h.db.Begin(ctx)
+	// See the analogous comment in workspaces.go Create: Serializable
+	// isolation plus checking quota inside this same transaction (instead
+	// of before it) closes the race where two concurrent creates both
+	// observe a below-limit count before either commits.
+	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tx begin failed"})
 		return
 	}
 	defer tx.Rollback(ctx)
+
+	if limits.MaxTags != -1 {
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM tags WHERE user_id = $1 AND deleted_at IS NULL`, userID).Scan(&count); err != nil {
+			respondSyncDatabaseError(c, "tag quota check", userID, []string{id}, err)
+			return
+		}
+		if count >= limits.MaxTags {
+			c.JSON(http.StatusForbidden, gin.H{"error": "tag limit reached", "code": "quota_exceeded"})
+			return
+		}
+	}
 
 	seq, err := incrementSeq(ctx, tx, userID)
 	if err != nil {
@@ -94,12 +100,12 @@ func (h *TagHandler) Create(c *gin.Context) {
 		`INSERT INTO tags (id, user_id, name, color, seq, updated_at) VALUES ($1,$2,$3,$4,$5,$6)`,
 		id, userID, req.Name, req.Color, seq, now,
 	); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create tag"})
+		respondSyncDatabaseError(c, "tag insert", userID, []string{id}, err)
 		return
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed"})
+		respondSyncDatabaseError(c, "tag create commit", userID, []string{id}, err)
 		return
 	}
 
