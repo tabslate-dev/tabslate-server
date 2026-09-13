@@ -6,29 +6,23 @@ package authstate
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
-	"time"
 
 	"github.com/TabSlate-dev/TabSlate-server/db"
 	"github.com/TabSlate-dev/TabSlate-server/internal/store"
+	"github.com/jackc/pgx/v5"
 )
-
-// cacheTTL bounds how stale a cached decision may be after Revoke's cache
-// invalidation is skipped due to a transient cache error.
-const cacheTTL = 60 * time.Second
 
 // State is the current authorization state of a user.
 type State struct {
 	IsVerified bool
 	Suspended  bool
-	// ValidAfter is the unix-second threshold below which an access token's
-	// issued-at time makes it revoked, even if not yet expired.
+	// ValidAfter is the Unix-nanosecond watermark at or before which an access
+	// token's signed issue time is revoked, even if not yet expired.
 	ValidAfter int64
 }
 
-// Store reads and invalidates per-user authorization state, backed by the
-// database with a short-lived cache in front of it.
+// Store reads authoritative per-user authorization state from the database
+// and invalidates the legacy cache after committed mutations.
 type Store struct {
 	db    *db.DB
 	cache store.Cache
@@ -43,42 +37,10 @@ func cacheKey(userID string) string {
 	return "tabslate:authstate:" + userID
 }
 
-func encodeState(s State) []byte {
-	return []byte(fmt.Sprintf("%s|%s|%d", flag(s.IsVerified), flag(s.Suspended), s.ValidAfter))
-}
-
-func flag(b bool) string {
-	if b {
-		return "1"
-	}
-	return "0"
-}
-
-func decodeState(b []byte) (State, bool) {
-	parts := strings.SplitN(string(b), "|", 3)
-	if len(parts) != 3 {
-		return State{}, false
-	}
-	validAfter, err := strconv.ParseInt(parts[2], 10, 64)
-	if err != nil {
-		return State{}, false
-	}
-	return State{
-		IsVerified: parts[0] == "1",
-		Suspended:  parts[1] == "1",
-		ValidAfter: validAfter,
-	}, true
-}
-
-// Get returns the current authorization state for userID, preferring a
-// short-lived cache entry and falling back to the database on a miss.
+// Get returns the current authorization state for userID from the database.
+// A stale cache cannot be authoritative here: it could accept a token that a
+// completed revocation, suspension, or verification-state update has invalidated.
 func (s *Store) Get(ctx context.Context, userID string) (State, error) {
-	if val, found, err := s.cache.Get(ctx, cacheKey(userID)); err == nil && found {
-		if state, ok := decodeState(val); ok {
-			return state, nil
-		}
-	}
-
 	var state State
 	var suspendedAt *int64
 	if err := s.db.QueryRow(ctx,
@@ -87,22 +49,26 @@ func (s *Store) Get(ctx context.Context, userID string) (State, error) {
 		return State{}, fmt.Errorf("authstate: get: %w", err)
 	}
 	state.Suspended = suspendedAt != nil
-
-	s.cache.Set(ctx, cacheKey(userID), encodeState(state), cacheTTL)
 	return state, nil
 }
 
-// Revoke invalidates every access token issued before now for userID. Call
-// this on logout, password reset, and account-deletion scheduling.
-func (s *Store) Revoke(ctx context.Context, userID string) error {
-	now := time.Now().Unix()
-	if _, err := s.db.Exec(ctx,
-		`UPDATE users SET token_valid_after = $1 WHERE id = $2`, now, userID,
+// RevokeInTx invalidates every access token issued at or before validAfter for
+// userID. Call it in the same transaction as the credential mutation.
+func (s *Store) RevokeInTx(ctx context.Context, tx pgx.Tx, userID string, validAfter int64) error {
+	if _, err := tx.Exec(ctx,
+		`UPDATE users SET token_valid_after = $1 WHERE id = $2`, validAfter, userID,
 	); err != nil {
-		return fmt.Errorf("authstate: revoke: %w", err)
+		return fmt.Errorf("authstate: revoke in transaction: %w", err)
 	}
-	// Best-effort: a failed Del just means the next Get() sees the stale
-	// cached state for up to cacheTTL before falling back to the database.
-	s.cache.Del(ctx, cacheKey(userID))
+	return nil
+}
+
+// Invalidate removes a legacy cached state after a committed mutation. Get
+// never trusts that cache for authorization, so cache failure cannot revive a
+// revoked token.
+func (s *Store) Invalidate(ctx context.Context, userID string) error {
+	if err := s.cache.Del(ctx, cacheKey(userID)); err != nil {
+		return fmt.Errorf("authstate: invalidate cache: %w", err)
+	}
 	return nil
 }

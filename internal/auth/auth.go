@@ -18,7 +18,8 @@ const (
 )
 
 type Claims struct {
-	UserID string `json:"uid"`
+	UserID              string `json:"uid"`
+	IssuedAtNanoseconds int64  `json:"iat_ns"`
 	jwt.RegisteredClaims
 }
 
@@ -38,11 +39,19 @@ func CheckPassword(hash, password string) error {
 
 // SignAccessToken generates a signed JWT access token for the given user.
 func SignAccessToken(userID, secret string) (string, error) {
+	return SignAccessTokenAt(userID, secret, time.Now())
+}
+
+// SignAccessTokenAt generates a signed JWT using issuedAt as the precise
+// authorization timestamp. The standard iat claim is second-granularity, so
+// iat_ns carries the signed nanosecond value used for revocation comparisons.
+func SignAccessTokenAt(userID, secret string, issuedAt time.Time) (string, error) {
 	claims := Claims{
-		UserID: userID,
+		UserID:              userID,
+		IssuedAtNanoseconds: issuedAt.UnixNano(),
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(AccessTokenTTL)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(issuedAt.Add(AccessTokenTTL)),
+			IssuedAt:  jwt.NewNumericDate(issuedAt),
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)

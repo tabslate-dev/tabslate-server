@@ -58,6 +58,22 @@ func (c *InMemoryCache) Get(_ context.Context, key string) ([]byte, bool, error)
 	return e.val, true, nil
 }
 
+func (c *InMemoryCache) Take(_ context.Context, key string) ([]byte, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	e, ok := c.data[key]
+	if !ok {
+		return nil, false, nil
+	}
+	if e.expireAt != 0 && time.Now().UnixNano() > e.expireAt {
+		delete(c.data, key)
+		return nil, false, nil
+	}
+	delete(c.data, key)
+	return e.val, true, nil
+}
+
 func (c *InMemoryCache) Del(_ context.Context, key string) error {
 	c.mu.Lock()
 	delete(c.data, key)

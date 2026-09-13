@@ -120,6 +120,33 @@ func (h *SyncHandler) Push(c *gin.Context) {
 
 	now := time.Now().UnixMilli()
 	var rejected []model.Rejected
+	storedTagDeletedAt := map[string]*int64{}
+	if len(req.Entities.Tags) > 0 {
+		rows, queryErr := tx.Query(ctx,
+			`SELECT id, deleted_at FROM tags WHERE user_id = $1 AND id = ANY($2)`, userID, tagIDs)
+		if queryErr != nil {
+			respondSyncDatabaseError(c, "tag lifecycle query", userID, tagIDs, queryErr)
+			return
+		}
+		for rows.Next() {
+			var (
+				id        string
+				deletedAt *int64
+			)
+			if scanErr := rows.Scan(&id, &deletedAt); scanErr != nil {
+				rows.Close()
+				respondSyncDatabaseError(c, "tag lifecycle scan", userID, tagIDs, scanErr)
+				return
+			}
+			storedTagDeletedAt[id] = deletedAt
+		}
+		rows.Close()
+		if rowsErr := rows.Err(); rowsErr != nil {
+			respondSyncDatabaseError(c, "tag lifecycle iteration", userID, tagIDs, rowsErr)
+			return
+		}
+	}
+
 	ownedWorkspaceIDs := entityIDSet{}
 	unavailableWorkspaceIDs := parentAvailability{}
 	if len(req.Entities.Workspaces) > 0 || len(req.Entities.Collections) > 0 || len(req.Entities.Groups) > 0 {
@@ -874,6 +901,24 @@ func (h *SyncHandler) Push(c *gin.Context) {
 	// ── Tags ──────────────────────────────────────────────────────────────────
 	var tagUpserts []model.Tag
 	for _, t := range req.Entities.Tags {
+		if t.DeletedAt != nil {
+			storedDeletedAt, exists := storedTagDeletedAt[t.ID]
+			if !exists {
+				// A client-side create-and-delete that never reached the server
+				// has no tombstone to replicate. Refuse it rather than storing an
+				// unbounded, quota-free tombstone with a client-controlled time.
+				rejected = append(rejected, model.Rejected{ID: t.ID, Reason: "invalid_state", Type: "tag"})
+				continue
+			}
+			if storedDeletedAt == nil {
+				deletedAt := now
+				t.DeletedAt = &deletedAt
+			} else {
+				// Preserve the original server tombstone timestamp so replaying a
+				// deletion cannot extend its retention window indefinitely.
+				t.DeletedAt = storedDeletedAt
+			}
+		}
 		if !tagQuota.Admit(t.ID, t.DeletedAt != nil, now) {
 			rejected = append(rejected, model.Rejected{ID: t.ID, Reason: "quota_exceeded", Type: "tag"})
 			continue

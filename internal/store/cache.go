@@ -11,5 +11,8 @@ import (
 type Cache interface {
 	Set(ctx context.Context, key string, val []byte, ttl time.Duration) error
 	Get(ctx context.Context, key string) ([]byte, bool, error)
+	// Take atomically returns and removes a value. It is used for single-use
+	// credentials so concurrent requests cannot validate the same value twice.
+	Take(ctx context.Context, key string) ([]byte, bool, error)
 	Del(ctx context.Context, key string) error
 }

@@ -12,12 +12,15 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/internal/mailer"
 	"github.com/TabSlate-dev/TabSlate-server/internal/model"
 	"github.com/TabSlate-dev/TabSlate-server/internal/search"
+	"github.com/jackc/pgx/v5"
 )
 
 // tombstoneWindowDays is the maximum expected delta-sync lag across devices.
 // It is intentionally fixed (not operator-configurable) — changing it is a protocol decision,
 // not an operational one. Operators should adjust TRASH_GRACE_DAYS instead.
 const tombstoneWindowDays = 7
+
+const accountDeletionFinalizationLease = time.Hour
 
 // CleanupBillingProvider is the billing capability cleanup needs to resolve
 // per-user Workspace retention periods.
@@ -270,6 +273,10 @@ func (h *CleanupHandler) phase2(ctx context.Context, nowMs, graceMs, tombstoneMs
 		`DELETE FROM groups WHERE is_deleted = 2 AND deleted_at < $1`, cutoff); err != nil {
 		log.Printf("cleanup phase2 groups: %v", err)
 	}
+	if _, err := h.db.Exec(ctx,
+		`DELETE FROM tags WHERE deleted_at IS NOT NULL AND deleted_at < $1`, nowMs-tombstoneMs); err != nil {
+		log.Printf("cleanup phase2 tags: %v", err)
+	}
 }
 
 // phase3 sends the 3-day reminder email to users whose deletion is due within
@@ -340,11 +347,12 @@ func (h *CleanupHandler) phase4(ctx context.Context) {
 	thirtyDays := int64(30 * 24 * 60 * 60)
 
 	rows, err := h.db.Query(ctx,
-		`SELECT id, name, email
+		`SELECT id
 		 FROM users
 		 WHERE deletion_requested_at IS NOT NULL
-		   AND deletion_requested_at + $1 <= $2`,
-		thirtyDays, now,
+		   AND deletion_requested_at + $1 <= $2
+		   AND (deletion_finalizing_at IS NULL OR deletion_finalizing_at < $3)`,
+		thirtyDays, now, now-int64(accountDeletionFinalizationLease.Seconds()),
 	)
 	if err != nil {
 		log.Printf("cleanup phase4 query: %v", err)
@@ -360,7 +368,7 @@ func (h *CleanupHandler) phase4(ctx context.Context) {
 	var accounts []account
 	for rows.Next() {
 		var a account
-		if err := rows.Scan(&a.id, &a.name, &a.email); err != nil {
+		if err := rows.Scan(&a.id); err != nil {
 			log.Printf("cleanup phase4 scan: %v", err)
 			continue
 		}
@@ -372,34 +380,57 @@ func (h *CleanupHandler) phase4(ctx context.Context) {
 	}
 
 	for _, a := range accounts {
-		tag, err := h.db.Exec(ctx,
-			`DELETE FROM users WHERE id = $1 AND deletion_requested_at IS NOT NULL AND deletion_requested_at + $2 <= $3`,
-			a.id, thirtyDays, now,
-		)
+		var claimed account
+		err := h.db.QueryRow(ctx, `
+			UPDATE users
+			SET deletion_finalizing_at = $1
+			WHERE id = $2
+			  AND deletion_requested_at IS NOT NULL
+			  AND deletion_requested_at + $3 <= $1
+			  AND (deletion_finalizing_at IS NULL OR deletion_finalizing_at < $4)
+			RETURNING id, name, email`,
+			now, a.id, thirtyDays, now-int64(accountDeletionFinalizationLease.Seconds()),
+		).Scan(&claimed.id, &claimed.name, &claimed.email)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
 		if err != nil {
-			log.Printf("cleanup phase4 delete user %s: %v", a.id, err)
+			log.Printf("cleanup phase4 claim user %s: %v", a.id, err)
 			continue
-		}
-		if tag.RowsAffected() == 0 {
-			// User logged in and cancelled deletion since the SELECT — skip.
-			continue
-		}
-
-		if err := h.mailer.SendAccountDeletion(context.Background(), a.email, a.name,
-			"deletion_executed", "en",
-			mailer.AccountDeletionEmailData{},
-		); err != nil {
-			log.Printf("cleanup phase4 send confirmation to %s: %v", a.email, err)
 		}
 
 		if ud, ok := h.billing.(billing.UserDeleter); ok {
-			if err := ud.OnUserDeleted(context.Background(), a.id); err != nil {
-				log.Printf("cleanup phase4 billing OnUserDeleted %s: %v", a.id, err)
+			if err := ud.OnUserDeleted(context.Background(), claimed.id); err != nil {
+				log.Printf("cleanup phase4 billing OnUserDeleted %s: %v", claimed.id, err)
+				if _, clearErr := h.db.Exec(ctx,
+					`UPDATE users SET deletion_finalizing_at = NULL WHERE id = $1 AND deletion_finalizing_at = $2`,
+					claimed.id, now,
+				); clearErr != nil {
+					log.Printf("cleanup phase4 release user %s: %v", claimed.id, clearErr)
+				}
+				continue
 			}
 		}
 
-		h.search.DeleteUserDocumentsAsync(a.id)
+		tag, err := h.db.Exec(ctx,
+			`DELETE FROM users WHERE id = $1 AND deletion_finalizing_at = $2`, claimed.id, now)
+		if err != nil {
+			log.Printf("cleanup phase4 delete user %s: %v", claimed.id, err)
+			continue
+		}
+		if tag.RowsAffected() == 0 {
+			continue
+		}
 
-		log.Printf("cleanup phase4: deleted account %s (%s)", a.id, a.email)
+		if err := h.mailer.SendAccountDeletion(context.Background(), claimed.email, claimed.name,
+			"deletion_executed", "en",
+			mailer.AccountDeletionEmailData{},
+		); err != nil {
+			log.Printf("cleanup phase4 send confirmation to %s: %v", claimed.email, err)
+		}
+
+		h.search.DeleteUserDocumentsAsync(claimed.id)
+
+		log.Printf("cleanup phase4: deleted account %s (%s)", claimed.id, claimed.email)
 	}
 }

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strings"
@@ -19,10 +20,13 @@ const IsVerifiedKey = "isVerified"
 // It also consults state to reject tokens issued before the user's last
 // logout/password-reset/account-deletion event, closing the window in which
 // a stolen-but-still-unexpired access token would otherwise keep working
-// after the user took one of those actions. If state cannot be reached, the
-// request proceeds as it would have before this check existed (fail open) —
-// an infra hiccup should not be able to lock out every user.
-func Auth(jwtSecret string, state *authstate.Store) gin.HandlerFunc {
+// after the user took one of those actions. Authorization state is required;
+// a lookup failure denies the request rather than bypassing revocation.
+type authStateReader interface {
+	Get(ctx context.Context, userID string) (authstate.State, error)
+}
+
+func Auth(jwtSecret string, state authStateReader) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		header := c.GetHeader("Authorization")
 		if header == "" || !strings.HasPrefix(header, "Bearer ") {
@@ -37,23 +41,28 @@ func Auth(jwtSecret string, state *authstate.Store) gin.HandlerFunc {
 			return
 		}
 
-		isVerified := true
-		if st, err := state.Get(c.Request.Context(), claims.UserID); err != nil {
+		st, err := state.Get(c.Request.Context(), claims.UserID)
+		if err != nil {
 			log.Printf("middleware: authstate lookup for user %s: %v", claims.UserID, err)
-		} else {
-			if claims.IssuedAt != nil && claims.IssuedAt.Unix() < st.ValidAfter {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session has been revoked, please sign in again"})
-				return
-			}
-			if st.Suspended {
-				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "account suspended"})
-				return
-			}
-			isVerified = st.IsVerified
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authorization state unavailable"})
+			return
+		}
+		issuedAt := claims.IssuedAtNanoseconds
+		if issuedAt == 0 && claims.IssuedAt != nil {
+			// Tokens issued before iat_ns was added retain second precision.
+			issuedAt = claims.IssuedAt.UnixNano()
+		}
+		if issuedAt <= st.ValidAfter {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session has been revoked, please sign in again"})
+			return
+		}
+		if st.Suspended {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "account suspended"})
+			return
 		}
 
 		c.Set(UserIDKey, claims.UserID)
-		c.Set(IsVerifiedKey, isVerified)
+		c.Set(IsVerifiedKey, st.IsVerified)
 		c.Next()
 	}
 }

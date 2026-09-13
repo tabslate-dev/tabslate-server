@@ -267,6 +267,36 @@ func TestCleanupRunOnceNotifiesBillingDeleterForExpiredAccounts(t *testing.T) {
 	}
 }
 
+func TestCleanupRunOnceRetriesExternalDeletionBeforeRemovingUser(t *testing.T) {
+	testDB := openCleanupTestDB(t)
+	now := time.Now().Unix()
+	expiredUserID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email:               "billing-delete-retry@example.com",
+		password:            "Password123",
+		deletionRequestedAt: int64Ptr(now - 31*24*60*60),
+	})
+
+	billingSpy := &cleanupBillingSpy{
+		Provider:  local.New(testDB),
+		deleteErr: errors.New("temporary Flexprice failure"),
+	}
+	h := NewCleanupHandler(testDB, 7, mailer.New(mailer.Config{}), billingSpy, nil)
+	h.runOnce(t.Context())
+
+	assertUserDeleted(t, testDB, expiredUserID, false)
+	if len(billingSpy.deletedUserIDs) != 1 {
+		t.Fatalf("expected 1 external deletion attempt, got %d", len(billingSpy.deletedUserIDs))
+	}
+
+	billingSpy.deleteErr = nil
+	h.runOnce(t.Context())
+
+	assertUserDeleted(t, testDB, expiredUserID, true)
+	if len(billingSpy.deletedUserIDs) != 2 {
+		t.Fatalf("expected 2 external deletion attempts, got %d", len(billingSpy.deletedUserIDs))
+	}
+}
+
 func openCleanupTestDB(t *testing.T) *db.DB {
 	t.Helper()
 
@@ -324,11 +354,12 @@ func setCleanupWorkspaceDeletedAt(t *testing.T, testDB *db.DB, workspaceID strin
 type cleanupBillingSpy struct {
 	billing.Provider
 	deletedUserIDs []string
+	deleteErr      error
 }
 
 func (s *cleanupBillingSpy) OnUserDeleted(_ context.Context, userID string) error {
 	s.deletedUserIDs = append(s.deletedUserIDs, userID)
-	return nil
+	return s.deleteErr
 }
 
 func assertDeletionReminderState(t *testing.T, testDB *db.DB, userID string, wantSet bool) {

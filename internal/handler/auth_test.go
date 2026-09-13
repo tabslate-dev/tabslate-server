@@ -322,6 +322,65 @@ func TestDeleteAccount_SchedulesDeletionForValidPassword(t *testing.T) {
 	}
 }
 
+func TestLogoutRevokesAuthenticatedAccessWithoutCurrentRefreshToken(t *testing.T) {
+	testDB := openAuthTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email:    "logout-revocation@example.com",
+		password: "Password123",
+	})
+
+	h := newAuthTestHandler(testDB)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set(middleware.UserIDKey, userID)
+	c.Request = httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader(`{"refresh_token":"already-removed"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	h.Logout(c)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d body=%s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	var validAfter int64
+	if err := testDB.QueryRow(t.Context(), `SELECT token_valid_after FROM users WHERE id = $1`, userID).Scan(&validAfter); err != nil {
+		t.Fatalf("read token_valid_after: %v", err)
+	}
+	if validAfter == 0 {
+		t.Fatal("token_valid_after was not advanced")
+	}
+}
+
+func TestLoginRejectsAccountDeletionFinalizationWithoutIssuingTokens(t *testing.T) {
+	testDB := openAuthTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email:    "finalizing-login@example.com",
+		password: "Password123",
+	})
+	if _, err := testDB.Exec(t.Context(), `UPDATE users SET deletion_finalizing_at = $1 WHERE id = $2`, time.Now().Unix(), userID); err != nil {
+		t.Fatalf("mark deletion finalizing: %v", err)
+	}
+
+	h := newAuthTestHandler(testDB)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"finalizing-login@example.com","password":"Password123"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	h.Login(c)
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d body=%s", w.Code, http.StatusConflict, w.Body.String())
+	}
+	var refreshTokenCount int
+	if err := testDB.QueryRow(t.Context(), `SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $1`, userID).Scan(&refreshTokenCount); err != nil {
+		t.Fatalf("count refresh tokens: %v", err)
+	}
+	if refreshTokenCount != 0 {
+		t.Fatalf("refresh token count = %d, want 0", refreshTokenCount)
+	}
+}
+
 func TestMe_DerivesDeletionScheduledAtFromLatestDeletionOrLogin(t *testing.T) {
 	testDB := openAuthTestDB(t)
 	userID := insertAuthTestUser(t, testDB, authTestUserSeed{

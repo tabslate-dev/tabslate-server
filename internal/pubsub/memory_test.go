@@ -3,11 +3,58 @@ package pubsub_test
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
 )
+
+func TestInMemoryHubTrySubscribeHonorsLimitAtomically(t *testing.T) {
+	h := pubsub.NewInMemoryHub()
+	defer h.Close()
+
+	const (
+		attempts = 32
+		limit    = 3
+	)
+
+	var admitted atomic.Int32
+	var connectionsMu sync.Mutex
+	connections := make([]int64, 0, limit)
+	var ready sync.WaitGroup
+	ready.Add(attempts)
+	start := make(chan struct{})
+	var done sync.WaitGroup
+	done.Add(attempts)
+
+	for range attempts {
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-start
+			connID, _, ok := h.TrySubscribe("user-1", limit)
+			if !ok {
+				return
+			}
+			admitted.Add(1)
+			connectionsMu.Lock()
+			connections = append(connections, connID)
+			connectionsMu.Unlock()
+		}()
+	}
+
+	ready.Wait()
+	close(start)
+	done.Wait()
+
+	if got := admitted.Load(); got != limit {
+		t.Fatalf("admitted = %d, want %d", got, limit)
+	}
+	for _, connID := range connections {
+		h.Unsubscribe("user-1", connID)
+	}
+}
 
 func TestInMemoryHub_BroadcastReachesSubscriber(t *testing.T) {
 	h := pubsub.NewInMemoryHub()

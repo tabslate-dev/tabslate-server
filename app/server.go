@@ -246,7 +246,6 @@ func (s *Server) setupRoutes() {
 		auth.POST("/register", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow), authH.Register)
 		auth.POST("/login", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow), authH.Login)
 		auth.POST("/refresh", authH.Refresh)
-		auth.POST("/logout", authH.Logout)
 		auth.POST("/verify-email", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow), authH.VerifyEmail)
 		auth.POST("/resend-verification", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow), authH.ResendVerification)
 		auth.POST("/forgot-password", middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow), authH.ForgotPassword)
@@ -266,6 +265,7 @@ func (s *Server) setupRoutes() {
 		// Exempt from RequireVerified: an unverified account must still be
 		// able to check its own status and remove itself.
 		api.GET("/auth/me", authH.Me)
+		api.POST("/auth/logout", authH.Logout)
 		api.POST("/auth/delete-account",
 			middleware.RateLimitByIP(s.infra.Limiter, s.cfg.RateLimitAuth, s.cfg.RateLimitAuthWindow),
 			authH.DeleteAccount,

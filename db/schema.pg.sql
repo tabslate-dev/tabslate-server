@@ -235,11 +235,23 @@ ON CONFLICT (plan_code) DO NOTHING;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at             BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_requested_at     BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_reminder_sent_at BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_finalizing_at    BIGINT;
 
--- Access-token revocation: tokens issued (iat) before this unix-second
--- timestamp are rejected by middleware.Auth even if still cryptographically
+-- Access-token revocation: tokens issued at or before this Unix-nanosecond
+-- watermark are rejected by middleware.Auth even if still cryptographically
 -- valid. Bumped on logout, password reset, and account-deletion scheduling.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS token_valid_after BIGINT NOT NULL DEFAULT 0;
+UPDATE users
+SET token_valid_after = token_valid_after * 1000000000
+WHERE token_valid_after > 0 AND token_valid_after < 1000000000000;
+
+-- Before tag tombstones were validated, clients could persist a far-future
+-- deleted_at value and prevent retention cleanup from reclaiming the row.
+-- Normalize those historical values to the migration time; future pushes are
+-- stamped by the server in SyncHandler.Push.
+UPDATE tags
+SET deleted_at = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
+WHERE deleted_at > FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT;
 
 -- Sync lifecycle integrity: a crafted push could previously write tri-state
 -- lifecycle columns outside {0,1,2}, producing rows that neither counted

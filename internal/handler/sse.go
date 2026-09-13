@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
 	"github.com/TabSlate-dev/TabSlate-server/internal/store"
+	"github.com/gin-gonic/gin"
 )
 
 // maxStreamsPerUser bounds how many concurrent SSE connections a single
@@ -37,19 +37,18 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 	}
 
 	// Validate and atomically consume the single-use token from cache.
-	val, found, err := h.cache.Get(ctx, "tabslate:sse_token:"+token)
+	val, found, err := h.cache.Take(ctx, "tabslate:sse_token:"+token)
 	if err != nil || !found {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired SSE token"})
 		return
 	}
 	userID := string(val)
-	// Consume: delete so it cannot be reused.
-	h.cache.Del(ctx, "tabslate:sse_token:"+token)
-
-	if h.hub.Count(userID) >= maxStreamsPerUser {
+	connID, ch, admitted := h.hub.TrySubscribe(userID, maxStreamsPerUser)
+	if !admitted {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many active sync streams for this account"})
 		return
 	}
+	defer h.hub.Unsubscribe(userID, connID)
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
@@ -64,9 +63,6 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
-
-	connID, ch := h.hub.Subscribe(userID)
-	defer h.hub.Unsubscribe(userID, connID)
 
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/TabSlate-dev/TabSlate-server/billing"
 	"github.com/TabSlate-dev/TabSlate-server/db"
@@ -1680,4 +1681,19 @@ func TestSyncPushTagQuotaEnforced(t *testing.T) {
 	assertRejected(t, decodeSyncPushResponse(t, secondRecorder), model.Rejected{
 		ID: "tag-3", Reason: "quota_exceeded", Type: "tag",
 	})
+}
+
+func TestSyncPushRejectsUnknownDeletedTag(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-unknown-deleted-tag@example.com", password: "password123"})
+	clientDeletedAt := time.Now().Add(365 * 24 * time.Hour).UnixMilli()
+
+	recorder := pushSync(t, testDB, userID, syncTestLimits(), model.SyncPushEntities{
+		Tags: []model.Tag{{ID: "unknown-deleted-tag", DeletedAt: &clientDeletedAt}},
+	})
+	assertSyncStatusOK(t, recorder)
+	assertRejected(t, decodeSyncPushResponse(t, recorder), model.Rejected{
+		ID: "unknown-deleted-tag", Reason: "invalid_state", Type: "tag",
+	})
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM tags WHERE id = 'unknown-deleted-tag'`, 0)
 }

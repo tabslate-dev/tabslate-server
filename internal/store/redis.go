@@ -31,6 +31,17 @@ func (c *RedisCache) Get(ctx context.Context, key string) ([]byte, bool, error) 
 	return val, true, nil
 }
 
+func (c *RedisCache) Take(ctx context.Context, key string) ([]byte, bool, error) {
+	val, err := c.rdb.GetDel(ctx, key).Bytes()
+	if err == redis.Nil {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return val, true, nil
+}
+
 func (c *RedisCache) Del(ctx context.Context, key string) error {
 	return c.rdb.Del(ctx, key).Err()
 }

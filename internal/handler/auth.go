@@ -262,9 +262,16 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		}
 	}
 
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sign in"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
 	var user model.User
-	err := h.db.QueryRow(ctx,
-		`SELECT id, name, email, password_hash, is_verified, created_at, updated_at, suspended_at FROM users WHERE email = $1`,
+	err = tx.QueryRow(ctx,
+		`SELECT id, name, email, password_hash, is_verified, created_at, updated_at, suspended_at FROM users WHERE email = $1 FOR UPDATE`,
 		req.Email,
 	).Scan(&user.ID, &user.Name, &user.Email, &user.PasswordHash, &user.IsVerified, &user.CreatedAt, &user.UpdatedAt, &user.SuspendedAt)
 	if err != nil {
@@ -287,15 +294,21 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	var verificationOTP string
+	var verificationLang string
+
 	// If the user hasn't verified their email yet, refresh the OTP so they
 	// always have a fresh code when they arrive at the verification screen.
 	// The per-email cooldown still applies to avoid duplicate sends when the
 	// user logs in repeatedly in quick succession.
 	if !user.IsVerified && h.mailer.Enabled() {
 		var lastSentAt int64
-		h.db.QueryRow(ctx,
+		if err := tx.QueryRow(ctx,
 			`SELECT COALESCE(otp_last_sent_at, 0) FROM users WHERE id = $1`, user.ID,
-		).Scan(&lastSentAt)
+		).Scan(&lastSentAt); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sign in"})
+			return
+		}
 
 		if wait := int64(otpEmailCooldown.Seconds()) - (time.Now().Unix() - lastSentAt); wait <= 0 {
 			otp := generateOTP()
@@ -303,31 +316,42 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			otpExpires := time.Now().Add(otpTTL).Unix()
 			loginNow := time.Now().Unix()
 			lang := parseLang(c.GetHeader("Accept-Language"))
-			h.db.Exec(ctx,
+			if _, err := tx.Exec(ctx,
 				`UPDATE users SET verification_token = $1, verification_expires_at = $2, otp_last_sent_at = $3, verification_attempts = 0, updated_at = $3 WHERE id = $4`,
 				otpHash, otpExpires, loginNow, user.ID,
-			)
-			go h.sendOTPEmail(user.Email, user.Name, otp, "verify", lang)
+			); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sign in"})
+				return
+			}
+			verificationOTP = otp
+			verificationLang = lang
 		}
 	}
 
-	resp, err := h.issueTokens(&user)
+	now := time.Now().Unix()
+	loginUpdate, err := tx.Exec(ctx,
+		`UPDATE users SET last_login_at = $1, updated_at = $2, deletion_requested_at = NULL, deletion_reminder_sent_at = NULL WHERE id = $3 AND deletion_finalizing_at IS NULL`,
+		now, now, user.ID,
+	)
+	if err != nil || loginUpdate.RowsAffected() == 0 {
+		if err == nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "account deletion is being finalized"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update last login"})
+		return
+	}
+	resp, err := h.issueTokensWithStore(ctx, tx, &user)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue tokens"})
 		return
 	}
-
-	now := time.Now().Unix()
-	if _, err := h.db.Exec(ctx,
-		`UPDATE users SET last_login_at = $1, updated_at = $2, deletion_requested_at = NULL, deletion_reminder_sent_at = NULL WHERE id = $3`,
-		now, now, user.ID,
-	); err != nil {
-		tokenHash := auth.HashRefreshToken(resp.RefreshToken)
-		if _, cleanupErr := h.db.Exec(ctx, `DELETE FROM refresh_tokens WHERE token_hash = $1`, tokenHash); cleanupErr != nil {
-			log.Printf("cleanup refresh token after last_login_at failure for user %s: %v", user.ID, cleanupErr)
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update last login"})
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue tokens"})
 		return
+	}
+	if verificationOTP != "" {
+		go h.sendOTPEmail(user.Email, user.Name, verificationOTP, "verify", verificationLang)
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -657,16 +681,19 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
 		return
 	}
+	if err := h.authstate.RevokeInTx(ctx, tx, userID, time.Now().UnixNano()); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+		return
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
 		return
 	}
 
-	// A changed password must invalidate every access token issued before
-	// now, not just refresh tokens — otherwise a stolen access token keeps
-	// working for up to its remaining 7-day lifetime after the reset.
-	h.authstate.Revoke(ctx, userID)
+	if err := h.authstate.Invalidate(ctx, userID); err != nil {
+		log.Printf("auth: invalidate state after password reset for %s: %v", userID, err)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "password reset successfully"})
 }
@@ -733,20 +760,36 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 
 // POST /auth/logout
 func (h *AuthHandler) Logout(c *gin.Context) {
+	ctx := c.Request.Context()
+	userID := middleware.UserID(c)
 	var req model.RefreshRequest
-	if err := c.ShouldBindJSON(&req); err == nil {
-		ctx := c.Request.Context()
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to log out"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	if err := c.ShouldBindJSON(&req); err == nil && req.RefreshToken != "" {
 		tokenHash := auth.HashRefreshToken(req.RefreshToken)
-		var userID string
-		if err := h.db.QueryRow(ctx,
-			`DELETE FROM refresh_tokens WHERE token_hash = $1 RETURNING user_id`, tokenHash,
-		).Scan(&userID); err == nil {
-			// Also invalidate the still-unexpired access token: without this,
-			// logging out only stops future refreshes, and any access token
-			// issued during the session keeps working until its own 7-day
-			// expiry.
-			h.authstate.Revoke(ctx, userID)
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM refresh_tokens WHERE token_hash = $1 AND user_id = $2`, tokenHash, userID,
+		); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to log out"})
+			return
 		}
+	}
+	if err := h.authstate.RevokeInTx(ctx, tx, userID, time.Now().UnixNano()); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to log out"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to log out"})
+		return
+	}
+	if err := h.authstate.Invalidate(ctx, userID); err != nil {
+		log.Printf("auth: invalidate state after logout for %s: %v", userID, err)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -796,7 +839,14 @@ func (h *AuthHandler) DeleteAccount(c *gin.Context) {
 		}
 	}
 
-	if _, err := h.db.Exec(ctx,
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to schedule deletion"})
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx,
 		`UPDATE users SET deletion_requested_at = $1, deletion_reminder_sent_at = NULL, updated_at = $2 WHERE id = $3`,
 		now, now, userID,
 	); err != nil {
@@ -807,8 +857,21 @@ func (h *AuthHandler) DeleteAccount(c *gin.Context) {
 	// Revoke all server-side sessions — including already-issued access
 	// tokens — so the user is forced to re-authenticate if they change their
 	// mind and want to log back in (which cancels deletion).
-	h.db.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID)
-	h.authstate.Revoke(ctx, userID)
+	if _, err := tx.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to schedule deletion"})
+		return
+	}
+	if err := h.authstate.RevokeInTx(ctx, tx, userID, time.Now().UnixNano()); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to schedule deletion"})
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to schedule deletion"})
+		return
+	}
+	if err := h.authstate.Invalidate(ctx, userID); err != nil {
+		log.Printf("auth: invalidate state after account deletion request for %s: %v", userID, err)
+	}
 
 	executesAt := now + 30*24*60*60
 	lang := parseLang(c.GetHeader("Accept-Language"))
