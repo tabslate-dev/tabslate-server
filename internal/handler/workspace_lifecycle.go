@@ -360,7 +360,7 @@ func restoreLegacyWorkspaceBookmarks(
 		  AND collection_id = ANY($4)
 		  AND is_trashed = 1
 		  AND seq >= $5
-		RETURNING id, user_id, title, url, COALESCE(description, ''), collection_id, is_archived`,
+		RETURNING id, user_id, title, url, COALESCE(description, ''), notes, collection_id, is_archived`,
 		seq, now, userID, candidateCollectionIDs, minimumSeq,
 	)
 	if err != nil {
@@ -377,6 +377,7 @@ func restoreLegacyWorkspaceBookmarks(
 			&document.Title,
 			&document.URL,
 			&document.Description,
+			&document.Notes,
 			&document.CollectionID,
 			&document.IsArchived,
 		); err != nil {
@@ -497,7 +498,7 @@ func workspaceBookmarkIDs(ctx context.Context, tx pgx.Tx, workspaceID string) ([
 
 func workspaceSearchDocuments(ctx context.Context, tx pgx.Tx, workspaceID string) ([]search.BookmarkDoc, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT b.id, b.user_id, b.title, b.url, COALESCE(b.description, ''), b.collection_id, b.is_archived
+		SELECT b.id, b.user_id, b.title, b.url, COALESCE(b.description, ''), b.notes, b.collection_id, b.is_archived
 		FROM bookmarks b
 		JOIN collections c ON c.id = b.collection_id
 		WHERE c.workspace_id = $1 AND b.is_trashed = 0
@@ -516,6 +517,7 @@ func workspaceSearchDocuments(ctx context.Context, tx pgx.Tx, workspaceID string
 			&document.Title,
 			&document.URL,
 			&document.Description,
+			&document.Notes,
 			&document.CollectionID,
 			&document.IsArchived,
 		); err != nil {

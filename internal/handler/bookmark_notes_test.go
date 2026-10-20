@@ -1,12 +1,15 @@
 package handler
 
 import (
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/TabSlate-dev/TabSlate-server/db"
 	"github.com/TabSlate-dev/TabSlate-server/internal/model"
+	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
 	"github.com/TabSlate-dev/TabSlate-server/internal/search"
 )
 
@@ -208,5 +211,228 @@ func TestBookmarkNotesMigrationRunsTwice(t *testing.T) {
 	}
 	if notesNullable != "NO" || !strings.HasPrefix(notesDefault, "''") || editedNullable != "YES" {
 		t.Fatalf("notes default/nullable = %q/%q, edited_at nullable = %q", notesDefault, notesNullable, editedNullable)
+	}
+}
+
+func insertNotesCollection(t *testing.T, testDB *db.DB, userID, workspaceID, collectionID string) {
+	t.Helper()
+	insertWorkspaceLifecycleRoot(t, testDB, userID, workspaceID, 0)
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO collections (id, user_id, workspace_id, name, icon, position, seq, is_deleted, created_at, updated_at)
+		VALUES ($1, $2, $3, 'Reading', '', 0, 1, 0, 1, 1)`, collectionID, userID, workspaceID); err != nil {
+		t.Fatalf("insert collection %s: %v", collectionID, err)
+	}
+}
+
+func marshalBookmarkRequest(t *testing.T, request model.BookmarkRequest) []byte {
+	t.Helper()
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatalf("marshal bookmark request: %v", err)
+	}
+	return body
+}
+
+func TestBookmarkRESTCarriesNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "bookmark-rest-notes@example.com", password: "password123"})
+	collectionID := "rest-notes-collection"
+	insertNotesCollection(t, testDB, userID, "rest-notes-workspace", collectionID)
+	handler := NewBookmarkHandler(testDB, nil, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+
+	var created model.Bookmark
+	decodeHandlerResponse(t, performHandlerRequest(t, userID, http.MethodPost, "/bookmarks", marshalBookmarkRequest(t, model.BookmarkRequest{
+		CollectionID: &collectionID, Title: "Doc", URL: "https://doc.example.com", Notes: stringPtr("First note"),
+	}), handler.Create), http.StatusCreated, &created)
+	if created.Notes == nil || *created.Notes != "First note" || created.EditedAt == nil {
+		t.Fatalf("created notes/edited_at = %v/%v, want both", created.Notes, created.EditedAt)
+	}
+
+	var withoutNotes model.Bookmark
+	decodeHandlerResponse(t, performHandlerRequest(t, userID, http.MethodPost, "/bookmarks", marshalBookmarkRequest(t, model.BookmarkRequest{
+		CollectionID: &collectionID, Title: "Plain", URL: "https://plain.example.com",
+	}), handler.Create), http.StatusCreated, &withoutNotes)
+	if stored := readStoredBookmarkNotes(t, testDB, withoutNotes.ID); stored.notes != "" {
+		t.Fatalf("notes = %q, want empty for a create without notes", stored.notes)
+	}
+
+	var listed []model.Bookmark
+	decodeHandlerResponse(t, performHandlerRequest(t, userID, http.MethodGet, "/bookmarks", nil, handler.List), http.StatusOK, &listed)
+	notesByID := map[string]string{}
+	for _, bookmark := range listed {
+		if bookmark.Notes == nil || bookmark.EditedAt == nil {
+			t.Fatalf("listed %s notes/edited_at = %v/%v, want both", bookmark.ID, bookmark.Notes, bookmark.EditedAt)
+		}
+		notesByID[bookmark.ID] = *bookmark.Notes
+	}
+	if notesByID[created.ID] != "First note" {
+		t.Fatalf("listed notes = %#v, want First note for %s", notesByID, created.ID)
+	}
+
+	update := func(request model.BookmarkRequest) int {
+		recorder := performHandlerRequestWithParam(t, userID, http.MethodPut, "/bookmarks/"+created.ID,
+			marshalBookmarkRequest(t, request), "id", created.ID, handler.Update)
+		return recorder.Code
+	}
+	before := time.Now().UnixMilli()
+	if code := update(model.BookmarkRequest{CollectionID: &collectionID, Title: "Doc renamed", URL: "https://doc.example.com"}); code != http.StatusOK {
+		t.Fatalf("update without notes status = %d", code)
+	}
+	stored := readStoredBookmarkNotes(t, testDB, created.ID)
+	if stored.notes != "First note" || stored.editedAt == nil || *stored.editedAt < before {
+		t.Fatalf("stored = %q/%v, want kept notes and the server time", stored.notes, stored.editedAt)
+	}
+
+	if code := update(model.BookmarkRequest{CollectionID: &collectionID, Title: "Doc renamed", URL: "https://doc.example.com", Notes: stringPtr("Second note")}); code != http.StatusOK {
+		t.Fatalf("update with notes status = %d", code)
+	}
+	if stored := readStoredBookmarkNotes(t, testDB, created.ID); stored.notes != "Second note" {
+		t.Fatalf("notes = %q, want Second note", stored.notes)
+	}
+
+	tooLong := strings.Repeat("a", model.MaxBookmarkNotesLength+1)
+	if code := update(model.BookmarkRequest{CollectionID: &collectionID, Title: "Doc renamed", URL: "https://doc.example.com", Notes: &tooLong}); code != http.StatusBadRequest {
+		t.Fatalf("over-long notes status = %d, want 400", code)
+	}
+	if stored := readStoredBookmarkNotes(t, testDB, created.ID); stored.notes != "Second note" {
+		t.Fatalf("notes = %q, want a rejected update to change nothing", stored.notes)
+	}
+}
+
+func TestBookmarkRESTUpdateOfMissingBookmarkIsNotFound(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "bookmark-rest-missing@example.com", password: "password123"})
+	collectionID := "rest-missing-collection"
+	insertNotesCollection(t, testDB, userID, "rest-missing-workspace", collectionID)
+	handler := NewBookmarkHandler(testDB, nil, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+
+	recorder := performHandlerRequestWithParam(t, userID, http.MethodPut, "/bookmarks/missing",
+		marshalBookmarkRequest(t, model.BookmarkRequest{CollectionID: &collectionID, Title: "Missing", URL: "https://missing.example.com"}),
+		"id", "missing", handler.Update)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d body=%s, want 404", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestWorkspaceSearchDocumentsIncludeNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "workspace-search-notes@example.com", password: "password123"})
+	insertNotesCollection(t, testDB, userID, "search-notes-workspace", "search-notes-collection")
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url, description,
+		                       position, seq, is_trashed, created_at, updated_at, notes)
+		VALUES ('search-notes-bookmark', $1, 'search-notes-collection', 'Indexed', 'https://indexed.example.com', '', '', 0, 1, 0, 1, 1, 'Indexed notes')`,
+		userID); err != nil {
+		t.Fatalf("insert bookmark: %v", err)
+	}
+	tx, err := testDB.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(t.Context())
+
+	documents, err := workspaceSearchDocuments(t.Context(), tx, "search-notes-workspace")
+	if err != nil {
+		t.Fatalf("workspace search documents: %v", err)
+	}
+	if len(documents) != 1 || documents[0].Notes != "Indexed notes" {
+		t.Fatalf("documents = %#v, want the bookmark with its notes", documents)
+	}
+}
+
+func TestBookmarkRESTCreatesUncategorizedNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "rest-uncategorized-notes@example.com", password: "password123"})
+	handler := NewBookmarkHandler(testDB, nil, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+	for _, collectionID := range []*string{nil, stringPtr("")} {
+		var created model.Bookmark
+		decodeHandlerResponse(t, performHandlerRequest(t, userID, http.MethodPost, "/bookmarks", marshalBookmarkRequest(t, model.BookmarkRequest{
+			CollectionID: collectionID, Title: "Uncategorized", URL: "https://example.com", Notes: stringPtr("Saved without a collection"),
+		}), handler.Create), http.StatusCreated, &created)
+		stored := readStoredBookmarkNotes(t, testDB, created.ID)
+		if stored.notes != "Saved without a collection" || stored.editedAt == nil {
+			t.Fatalf("stored = %q/%v, want notes and edit time", stored.notes, stored.editedAt)
+		}
+	}
+}
+
+func TestBookmarkRESTClearsNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "rest-clear-notes@example.com", password: "password123"})
+	collectionID := "rest-clear-collection"
+	insertNotesCollection(t, testDB, userID, "rest-clear-workspace", collectionID)
+	if _, err := testDB.Exec(t.Context(), `INSERT INTO bookmarks (id, user_id, collection_id, title, url, notes)
+		VALUES ('rest-clear-bookmark', $1, $2, 'Clear', 'https://example.com', 'Previous notes')`, userID, collectionID); err != nil {
+		t.Fatalf("insert bookmark: %v", err)
+	}
+	handler := NewBookmarkHandler(testDB, nil, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+	recorder := performHandlerRequestWithParam(t, userID, http.MethodPut, "/bookmarks/rest-clear-bookmark", marshalBookmarkRequest(t, model.BookmarkRequest{
+		CollectionID: &collectionID, Title: "Clear", URL: "https://example.com", Notes: stringPtr(""),
+	}), "id", "rest-clear-bookmark", handler.Update)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s, want 200", recorder.Code, recorder.Body.String())
+	}
+	if stored := readStoredBookmarkNotes(t, testDB, "rest-clear-bookmark"); stored.notes != "" {
+		t.Fatalf("notes = %q, want explicitly cleared", stored.notes)
+	}
+}
+
+func TestBookmarkRESTCreateNotesLimitCountsRunes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "rest-limit-notes@example.com", password: "password123"})
+	handler := NewBookmarkHandler(testDB, nil, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+	longest := strings.Repeat("笔", model.MaxBookmarkNotesLength)
+	var created model.Bookmark
+	decodeHandlerResponse(t, performHandlerRequest(t, userID, http.MethodPost, "/bookmarks", marshalBookmarkRequest(t, model.BookmarkRequest{
+		Title: "Longest", URL: "https://example.com", Notes: &longest,
+	}), handler.Create), http.StatusCreated, &created)
+	if stored := readStoredBookmarkNotes(t, testDB, created.ID); stored.notes != longest {
+		t.Fatalf("stored note length = %d runes, want %d", len([]rune(stored.notes)), model.MaxBookmarkNotesLength)
+	}
+	tooLong := longest + "!"
+	recorder := performHandlerRequest(t, userID, http.MethodPost, "/bookmarks", marshalBookmarkRequest(t, model.BookmarkRequest{
+		Title: "Rejected", URL: "https://example.com", Notes: &tooLong,
+	}), handler.Create)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400", recorder.Code, recorder.Body.String())
+	}
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM bookmarks`, 1)
+}
+
+func TestBookmarkRESTListRejectsScanFailure(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "rest-list-scan@example.com", password: "password123"})
+	insertNotesCollection(t, testDB, userID, "rest-scan-workspace", "rest-scan-collection")
+	// A nullable legacy favicon cannot be scanned into the response's string.
+	if _, err := testDB.Exec(t.Context(), `INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url, description)
+		VALUES ('rest-scan-bookmark', $1, 'rest-scan-collection', 'Scan failure', 'https://example.com', NULL, '')`, userID); err != nil {
+		t.Fatalf("insert bookmark: %v", err)
+	}
+	handler := NewBookmarkHandler(testDB, nil, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+	recorder := performHandlerRequest(t, userID, http.MethodGet, "/bookmarks", nil, handler.List)
+	if recorder.Code != http.StatusInternalServerError || recorder.Body.String() != `{"error":"failed to list bookmarks"}` {
+		t.Fatalf("status = %d body=%s, want generic 500", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestWorkspaceLegacyRestoreSearchDocumentsIncludeNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "legacy-restore-notes@example.com", password: "password123"})
+	insertNotesCollection(t, testDB, userID, "legacy-notes-workspace", "legacy-notes-collection")
+	if _, err := testDB.Exec(t.Context(), `INSERT INTO bookmarks (id, user_id, collection_id, title, url, description, seq, is_trashed, notes)
+		VALUES ('legacy-notes-bookmark', $1, 'legacy-notes-collection', 'Legacy notes', 'https://example.com', '', 1, 1, 'Restored legacy notes')`, userID); err != nil {
+		t.Fatalf("insert bookmark: %v", err)
+	}
+	tx, err := testDB.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(t.Context())
+	documents, err := restoreLegacyWorkspaceBookmarks(t.Context(), tx, userID, []string{"legacy-notes-collection"}, 1, 2, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatalf("restore legacy search documents: %v", err)
+	}
+	if len(documents) != 1 || documents[0].Notes != "Restored legacy notes" {
+		t.Fatalf("documents = %#v, want restored notes", documents)
 	}
 }

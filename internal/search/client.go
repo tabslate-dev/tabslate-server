@@ -53,7 +53,7 @@ func (c *Client) initIndex() {
 	}
 	if _, err := c.index.UpdateSettings(&meilisearch.Settings{
 		FilterableAttributes: []string{"userId"},
-		SearchableAttributes: []string{"title", "url", "description"},
+		SearchableAttributes: []string{"title", "url", "description", "notes"},
 	}); err != nil {
 		log.Printf("[search] updateSettings: %v", err)
 	}

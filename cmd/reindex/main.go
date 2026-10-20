@@ -17,11 +17,11 @@ import (
 	"log"
 	"time"
 
-	"github.com/joho/godotenv"
-	meilisearch "github.com/meilisearch/meilisearch-go"
 	"github.com/TabSlate-dev/TabSlate-server/app"
 	"github.com/TabSlate-dev/TabSlate-server/db"
 	"github.com/TabSlate-dev/TabSlate-server/internal/search"
+	"github.com/joho/godotenv"
+	meilisearch "github.com/meilisearch/meilisearch-go"
 )
 
 func main() {
@@ -71,7 +71,7 @@ func main() {
 	// ── Stream bookmarks from DB and index in batches ────────────────────────
 	ctx := context.Background()
 	rows, err := database.Query(ctx,
-		`SELECT id, user_id, title, url, COALESCE(description, ''),
+		`SELECT id, user_id, title, url, COALESCE(description, ''), notes,
 		        COALESCE(collection_id, ''), is_archived
 		   FROM bookmarks
 		  WHERE is_trashed = 0 AND deleted_at IS NULL`)
@@ -87,7 +87,7 @@ func main() {
 	for rows.Next() {
 		var doc search.BookmarkDoc
 		if err := rows.Scan(&doc.ID, &doc.UserID, &doc.Title, &doc.URL,
-			&doc.Description, &doc.CollectionID, &doc.IsArchived); err != nil {
+			&doc.Description, &doc.Notes, &doc.CollectionID, &doc.IsArchived); err != nil {
 			log.Fatalf("scan row: %v", err)
 		}
 		batch = append(batch, doc)

@@ -299,6 +299,7 @@ h.db.QueryRowContext(ctx, h.db.Rebind(`SELECT * FROM users WHERE email = ?`), em
 - **Collection `is_default` 字段**：`model.Collection` 含 `IsDefault bool \`json:"is_default"\`` 字段，由 Pull handler 的 CTE 计算（每个 workspace 中 `position` 最小的活跃集合 `is_default = true`，archived/trashed 集合不参与计算），**不存入 DB 列**，是查询时派生的只读字段。前端 `workspace-store.mergeFromServer` 读取此字段直接写入本地 state，不再本地推算 default 集合。
 - **Tag 模型缺少 UpdatedAt**：`model.Tag` 结构体无 `UpdatedAt` 字段，Pull handler 的 tag SELECT 因此只取 6 列（无 `updated_at`）；LWW 通过 `seq` 而非 `updated_at` 实现。
 - **Bookmark tag_ids**：`bookmarks` 表有 `tag_ids text[] NOT NULL DEFAULT '{}'` 列，存储该书签关联的 Tag ID 数组。`model.Bookmark.TagIDs []string` 对应此列；Push upsert 和 Pull SELECT 均包含 `tag_ids`；pgx 原生支持 `[]string ↔ text[]` 扫描，无需额外包。
+- **Bookmark notes / edited_at**：`bookmarks.notes TEXT NOT NULL DEFAULT ''`、`bookmarks.edited_at BIGINT`（可空）。`model.Bookmark.Notes *string` / `EditedAt *int64`，nil 表示客户端未发送：Push 与 REST 更新未发送 `notes` 时保留库中值（`COALESCE`），未发送 `edited_at` 时写服务端时间；超过 `model.MaxBookmarkNotesLength`（10,000 rune）的 Push 以 `invalid_field` 拒绝，REST 由 `binding:"max=10000"` 返回 400。搜索文档（sync push、REST、workspace 恢复、`cmd/reindex`）都使用库中备注。
 
 ---
 

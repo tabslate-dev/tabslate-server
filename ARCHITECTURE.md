@@ -127,6 +127,7 @@ TabSlate-server/
 - **软删除**：所有实体表有 `deleted_at BIGINT` 列，删除操作写 `deleted_at = now` 而非 `DELETE`
 - **永久删除三态**：bookmarks 的 `is_trashed INT`、collections/groups/**workspaces** 的 `is_deleted INT`：`0`=active，`1`=soft-deleted（回收站/保留期），`2`=permanently deleted（墓碑）。客户端 `permanentlyDelete*` 推送 state=2；Pull 响应原样返回 state=2 记录供其他设备同步删除。**服务端级联**：Push 处理 collection `is_deleted=2` 时，服务端自动将该集合下所有 `is_trashed < 2` 的书签更新为 `is_trashed=2`（防止客户端未推送书签 tombstone 时产生孤儿书签）。Workspace 的三态转换（含其 collections/bookmarks/groups 的级联可见性）由 `WorkspaceLifecycleService` 独立管理，见下文「Workspace 生命周期」——这是本次工作区管理重构新增的、workspaces 表特有的行为，其它四张表仍是本节描述的扁平三态
 - **冲突解决（LWW）**：`ON CONFLICT (id) DO UPDATE ... WHERE updated_at < EXCLUDED.updated_at`，时间戳较大者胜出
+- **书签备注与编辑时间**：`notes` 与 `edited_at` 是可选字段。Push 未携带 `notes`（旧扩展）时保留库中备注，未携带 `edited_at` 时写入服务端时间；`notes` 超过 10,000 字符（rune）时该书签以 `invalid_field` 拒绝。upsert `RETURNING notes`，搜索文档始终使用库中备注。`updated_at` 仍只用于 LWW，不受 `edited_at` 影响。Pull 与 REST 读取都返回两个字段；REST 更新未携带 `notes` 时保留原值
 
 ### Push 流程
 
@@ -335,7 +336,7 @@ currentSeq(ctx, d *db.DB, userID) (int64, error)
 | `user_sync_seq` | user_id PK, seq BIGINT | 每用户同步序列计数器 |
 | `workspaces` | id, user_id, seq, deleted_at, **is_deleted INT**, **deletion_model SMALLINT** | `is_deleted`: 0/1/2 三态（详见「Workspace 生命周期」）；`deletion_model`: `0`=legacy（子实体已级联软删除）、`1`=parent-tombstone（默认，子实体行不受影响，仅 workspace 行改变）；CHECK 约束 `is_deleted IN (0,1,2)`、`deletion_model IN (0,1)`；state=2 时 `name/icon/color/position` 已被 `applyWorkspacePurge` 清空为墓碑形状 |
 | `collections` | id, user_id, workspace_id, seq, deleted_at, archived_at, **is_deleted INT** | `archived_at` 非空 = 已归档；`is_deleted`: 0/1/2 三态 |
-| `bookmarks` | id, user_id, collection_id, seq, deleted_at, tag_ids text[], **is_trashed INT** | `is_trashed`: 0/1/2 三态；`tag_ids` 存书签关联的 Tag ID 数组 |
+| `bookmarks` | id, user_id, collection_id, seq, deleted_at, tag_ids text[], **is_trashed INT**, notes TEXT, edited_at BIGINT | `is_trashed`: 0/1/2 三态；`tag_ids` 存书签关联的 Tag ID 数组；`notes` 纯文本备注（`NOT NULL DEFAULT ''`，最多 10,000 字符）；`edited_at` 客户端上报的最后编辑时间（Unix ms，旧行为 NULL） |
 | `tags` | id, user_id, seq, deleted_at, updated_at | 含同步字段（updated_at 用于 LWW） |
 | `groups` | id, user_id, workspace_id, seq, deleted_at, **is_deleted INT** | `is_deleted`: 0/1/2 三态；软删除保留行 |
 | `group_tabs` | id, group_id FK→groups, title, url, favicon, position | 组内 tab；ON DELETE CASCADE；无 seq，整体快照替换 |
@@ -364,7 +365,7 @@ CREATE INDEX idx_workspaces_retention    ON workspaces (user_id, is_deleted, del
 `internal/search.Client` 是一个 nil-safe 包装器：
 
 - `MEILISEARCH_HOST` 为空 → `search.New()` 返回 `nil`，所有方法均为 no-op，服务正常启动但不索引
-- 非空 → 在 `bookmarks` 索引上设置 `FilterableAttributes: ["userId"]`，`SearchableAttributes: ["title", "url", "description"]`
+- 非空 → 在 `bookmarks` 索引上设置 `FilterableAttributes: ["userId"]`，`SearchableAttributes: ["title", "url", "description", "notes"]`（搜索结果不返回 `notes`）
 - `UpsertBookmark` / `DeleteBookmark` — 单条 fire-and-forget goroutine（REST 路径：`/bookmarks` CRUD）
 - `BulkUpsertAsync` / `BulkDeleteAsync` — 批量 fire-and-forget goroutine（sync push 路径：将当次 push 中所有成功的书签一次性提交到索引，避免 N-goroutine / N-connection 风暴）；失败时记录日志但不影响 HTTP 响应
 - `SearchBookmarks` 在查询时强制追加 `Filter: userId = "<userID>"`，确保跨用户数据隔离
