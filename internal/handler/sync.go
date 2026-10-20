@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TabSlate-dev/TabSlate-server/billing"
 	"github.com/TabSlate-dev/TabSlate-server/db"
@@ -833,6 +835,12 @@ func (h *SyncHandler) Push(c *gin.Context) {
 			rejected = append(rejected, model.Rejected{ID: bookmark.ID, Reason: "invalid_state", Type: "bookmark"})
 			continue
 		}
+		if bookmark.Notes != nil && utf8.RuneCountInString(*bookmark.Notes) > model.MaxBookmarkNotesLength {
+			rejected = append(rejected, model.Rejected{
+				ID: bookmark.ID, Reason: model.RejectionReasonInvalidField, Type: "bookmark",
+			})
+			continue
+		}
 		if dependency := classifyParentRejection(
 			bookmark.ID, "bookmark", bookmark.CollectionID, "collection", true,
 			ownedCollectionIDs, acceptedCollectionIDs, unavailableCollectionIDs,
@@ -855,42 +863,41 @@ func (h *SyncHandler) Push(c *gin.Context) {
 			if tagIDs == nil {
 				tagIDs = []string{}
 			}
+			// A push without notes (an extension that predates them) keeps the
+			// stored notes; a push without edited_at records the server time.
 			batch.Queue(`
 				INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url, description,
-				                       is_favorite, is_archived, is_trashed, position, seq, deleted_at, created_at, updated_at, tag_ids)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15)
+				                       is_favorite, is_archived, is_trashed, position, seq, deleted_at, created_at, updated_at, tag_ids,
+				                       notes, edited_at)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,COALESCE($16::text, ''),COALESCE($17::bigint, $14))
 				ON CONFLICT (id) DO UPDATE
 				  SET collection_id=$3, title=$4, url=$5, favicon_url=$6, description=$7,
-				      is_favorite=$8, is_archived=$9, is_trashed=$10, position=$11, seq=$12, deleted_at=$13, updated_at=$14, tag_ids=$15
-				WHERE bookmarks.user_id = $2 AND bookmarks.updated_at < $14`,
+				      is_favorite=$8, is_archived=$9, is_trashed=$10, position=$11, seq=$12, deleted_at=$13, updated_at=$14, tag_ids=$15,
+				      notes=COALESCE($16::text, bookmarks.notes), edited_at=COALESCE($17::bigint, $14)
+				WHERE bookmarks.user_id = $2 AND bookmarks.updated_at < $14
+				RETURNING notes`,
 				bm.ID, userID, bm.CollectionID, bm.Title, bm.URL, bm.FaviconURL, bm.Description,
-				bm.IsFavorite, bm.IsArchived, bm.IsTrashed, bm.Position, seq, bm.DeletedAt, now, tagIDs)
+				bm.IsFavorite, bm.IsArchived, bm.IsTrashed, bm.Position, seq, bm.DeletedAt, now, tagIDs,
+				bm.Notes, bm.EditedAt)
 		}
 		br := tx.SendBatch(ctx, batch)
 		for _, bm := range bookmarkUpserts {
-			ct, err := br.Exec()
+			var storedNotes string
+			err := br.QueryRow().Scan(&storedNotes)
+			if errors.Is(err, pgx.ErrNoRows) {
+				rejected = append(rejected, staleRejection(bm.ID, "bookmark"))
+				continue
+			}
 			if err != nil {
 				br.Close()
 				respondSyncDatabaseError(c, "bookmark upsert", userID, bookmarkIDs, err)
 				return
 			}
-			if ct.RowsAffected() == 0 {
-				rejected = append(rejected, staleRejection(bm.ID, "bookmark"))
-			} else {
-				if bm.DeletedAt != nil || bm.IsTrashed > 0 {
-					searchDeletes = append(searchDeletes, bm.ID)
-				} else {
-					searchUpserts = append(searchUpserts, search.BookmarkDoc{
-						ID:           bm.ID,
-						UserID:       userID,
-						Title:        bm.Title,
-						URL:          bm.URL,
-						Description:  bm.Description,
-						CollectionID: derefStr(bm.CollectionID),
-						IsArchived:   bm.IsArchived,
-					})
-				}
+			if bm.DeletedAt != nil || bm.IsTrashed > 0 {
+				searchDeletes = append(searchDeletes, bm.ID)
+				continue
 			}
+			searchUpserts = append(searchUpserts, syncBookmarkSearchDoc(userID, bm, storedNotes))
 		}
 		if closeErr := br.Close(); closeErr != nil {
 			respondSyncDatabaseError(c, "close bookmark batch", userID, bookmarkIDs, closeErr)
@@ -1163,7 +1170,8 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 	// Bookmarks
 	bmRows, err := h.db.Query(ctx,
 		`SELECT id, user_id, collection_id, title, url, favicon_url, description,
-                is_favorite, is_archived, is_trashed, tag_ids, position, seq, deleted_at, created_at, updated_at
+                is_favorite, is_archived, is_trashed, tag_ids, position, seq, deleted_at, created_at, updated_at,
+                notes, edited_at
          FROM bookmarks WHERE user_id=$1 AND seq>$2 ORDER BY seq ASC`,
 		userID, afterSeq)
 	if err != nil {
@@ -1175,7 +1183,7 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 		var bm model.Bookmark
 		if err := bmRows.Scan(&bm.ID, &bm.UserID, &bm.CollectionID, &bm.Title, &bm.URL, &bm.FaviconURL,
 			&bm.Description, &bm.IsFavorite, &bm.IsArchived, &bm.IsTrashed, &bm.TagIDs, &bm.Position,
-			&bm.Seq, &bm.DeletedAt, &bm.CreatedAt, &bm.UpdatedAt); err != nil {
+			&bm.Seq, &bm.DeletedAt, &bm.CreatedAt, &bm.UpdatedAt, &bm.Notes, &bm.EditedAt); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "bookmark scan failed"})
 			return
 		}
@@ -1298,4 +1306,20 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 	resp.ServerSeq = serverSeq
 
 	c.JSON(http.StatusOK, resp)
+}
+
+// syncBookmarkSearchDoc builds a pushed bookmark's search document from the
+// notes stored by the upsert: a push from an extension that predates notes
+// sends none, and the index must keep the stored ones.
+func syncBookmarkSearchDoc(userID string, bookmark model.Bookmark, storedNotes string) search.BookmarkDoc {
+	return search.BookmarkDoc{
+		ID:           bookmark.ID,
+		UserID:       userID,
+		Title:        bookmark.Title,
+		URL:          bookmark.URL,
+		Description:  bookmark.Description,
+		Notes:        storedNotes,
+		CollectionID: derefStr(bookmark.CollectionID),
+		IsArchived:   bookmark.IsArchived,
+	}
 }

@@ -7,6 +7,7 @@ type BookmarkDoc struct {
 	Title        string `json:"title"`
 	URL          string `json:"url"`
 	Description  string `json:"description"`
+	Notes        string `json:"notes,omitempty"`
 	CollectionID string `json:"collectionId"`
 	IsArchived   bool   `json:"isArchived"`
 }

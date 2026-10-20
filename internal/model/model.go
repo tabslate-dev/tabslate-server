@@ -65,6 +65,9 @@ type Collection struct {
 	IsDefault   bool    `json:"is_default"`
 }
 
+// MaxBookmarkNotesLength is the longest note a bookmark may carry, in characters.
+const MaxBookmarkNotesLength = 10000
+
 // Bookmark is a saved URL.
 type Bookmark struct {
 	ID           string   `json:"id"`
@@ -83,6 +86,10 @@ type Bookmark struct {
 	UpdatedAt    int64    `json:"updated_at"`
 	Seq          int64    `json:"seq"`
 	DeletedAt    *int64   `json:"deleted_at,omitempty"`
+	// Notes is nil when a client did not send it; such writes keep the stored notes.
+	Notes *string `json:"notes,omitempty"`
+	// EditedAt is the client-reported Unix ms of the user's last edit; nil for rows that predate it.
+	EditedAt *int64 `json:"edited_at,omitempty"`
 }
 
 // Tag is a label that can be applied to bookmarks.
@@ -192,6 +199,7 @@ type BookmarkRequest struct {
 	URL          string  `json:"url"         binding:"required,url"`
 	FaviconURL   string  `json:"favicon_url"`
 	Description  string  `json:"description"`
+	Notes        *string `json:"notes"       binding:"omitempty,max=10000"`
 	IsFavorite   bool    `json:"is_favorite"`
 	IsArchived   bool    `json:"is_archived"`
 	IsTrashed    bool    `json:"is_trashed"`
@@ -218,6 +226,7 @@ const (
 	RejectionReasonWorkspaceDeleted    = "workspace_deleted"
 	RejectionReasonParentDeleted       = "parent_deleted"
 	RejectionReasonPermanentlyDeleted  = "permanently_deleted"
+	RejectionReasonInvalidField        = "invalid_field"
 )
 
 // SyncWorkspace is the server-authoritative representation returned by pull.

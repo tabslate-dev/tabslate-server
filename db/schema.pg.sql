@@ -290,3 +290,9 @@ BEGIN
         CHECK (is_deleted IN (0, 1, 2));
     END IF;
 END $$;
+
+-- Bookmark notes and the client-reported time of the user's last edit.
+-- edited_at stays NULL for rows written before it existed; clients fall back
+-- to updated_at for those.
+ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS edited_at BIGINT;
