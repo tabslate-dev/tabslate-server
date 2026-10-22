@@ -118,12 +118,13 @@ type Bookmark struct {
 
 // Tag is a label that can be applied to bookmarks.
 type Tag struct {
-	ID        string `json:"id"`
-	UserID    string `json:"user_id"`
-	Name      string `json:"name"`
-	Color     string `json:"color,omitempty"`
-	Seq       int64  `json:"seq"`
-	DeletedAt *int64 `json:"deleted_at,omitempty"`
+	ParentID  *string `json:"parent_id,omitempty"`
+	ID        string  `json:"id"`
+	UserID    string  `json:"user_id"`
+	Name      string  `json:"name"`
+	Color     string  `json:"color,omitempty"`
+	Seq       int64   `json:"seq"`
+	DeletedAt *int64  `json:"deleted_at,omitempty"`
 }
 
 // Group is a saved tab group. Tabs sync as a snapshot — no individual tab seq.
@@ -232,8 +233,9 @@ type BookmarkRequest struct {
 }
 
 type TagRequest struct {
-	Name  string `json:"name"  binding:"required,min=1,max=50"`
-	Color string `json:"color"`
+	Name     string  `json:"name"`
+	ParentID *string `json:"parent_id,omitempty"`
+	Color    string  `json:"color"`
 }
 
 // ─── Sync DTOs ────────────────────────────────────────────────────────────────
@@ -313,6 +315,7 @@ type SyncPushResponse struct {
 }
 
 type Rejected struct {
+	Field      string `json:"field,omitempty"`
 	ID         string `json:"id"`
 	Reason     string `json:"reason"`
 	Type       string `json:"type"`

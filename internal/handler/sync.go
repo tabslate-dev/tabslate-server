@@ -128,29 +128,32 @@ func (h *SyncHandler) Push(c *gin.Context) {
 
 	now := time.Now().UnixMilli()
 	var rejected []model.Rejected
-	storedTagDeletedAt := map[string]*int64{}
+	var storedTags []model.Tag
+	storedTagUpdatedAt := map[string]int64{}
+	foreignTagIDs := entityIDSet{}
 	if len(req.Entities.Tags) > 0 {
-		rows, queryErr := tx.Query(ctx,
-			`SELECT id, deleted_at FROM tags WHERE user_id = $1 AND id = ANY($2)`, userID, tagIDs)
+		storedTags, storedTagUpdatedAt, err = loadOwnedTags(ctx, tx, userID)
+		if err != nil {
+			respondSyncDatabaseError(c, "tag graph query", userID, tagIDs, err)
+			return
+		}
+		rows, queryErr := tx.Query(ctx, `SELECT id FROM tags WHERE id = ANY($1) AND user_id <> $2`, tagIDs, userID)
 		if queryErr != nil {
-			respondSyncDatabaseError(c, "tag lifecycle query", userID, tagIDs, queryErr)
+			respondSyncDatabaseError(c, "tag ownership query", userID, tagIDs, queryErr)
 			return
 		}
 		for rows.Next() {
-			var (
-				id        string
-				deletedAt *int64
-			)
-			if scanErr := rows.Scan(&id, &deletedAt); scanErr != nil {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
 				rows.Close()
-				respondSyncDatabaseError(c, "tag lifecycle scan", userID, tagIDs, scanErr)
+				respondSyncDatabaseError(c, "tag ownership scan", userID, tagIDs, scanErr)
 				return
 			}
-			storedTagDeletedAt[id] = deletedAt
+			foreignTagIDs.Add(id)
 		}
 		rows.Close()
 		if rowsErr := rows.Err(); rowsErr != nil {
-			respondSyncDatabaseError(c, "tag lifecycle iteration", userID, tagIDs, rowsErr)
+			respondSyncDatabaseError(c, "tag ownership iteration", userID, tagIDs, rowsErr)
 			return
 		}
 	}
@@ -485,33 +488,6 @@ func (h *SyncHandler) Push(c *gin.Context) {
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			respondSyncDatabaseError(c, "bookmark quota iteration", userID, bookmarkIDs, err)
-			return
-		}
-	}
-
-	tagQuota := newRetainedQuota(limits.MaxTags)
-	if limits.MaxTags != -1 && len(req.Entities.Tags) > 0 {
-		rows, err := tx.Query(ctx,
-			`SELECT id, updated_at FROM tags WHERE user_id = $1 AND deleted_at IS NULL`, userID)
-		if err != nil {
-			respondSyncDatabaseError(c, "tag quota query", userID, tagIDs, err)
-			return
-		}
-		for rows.Next() {
-			var (
-				id        string
-				updatedAt int64
-			)
-			if err := rows.Scan(&id, &updatedAt); err != nil {
-				rows.Close()
-				respondSyncDatabaseError(c, "tag quota scan", userID, tagIDs, err)
-				return
-			}
-			tagQuota.AddRetained(id, updatedAt)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			respondSyncDatabaseError(c, "tag quota iteration", userID, tagIDs, err)
 			return
 		}
 	}
@@ -919,42 +895,48 @@ func (h *SyncHandler) Push(c *gin.Context) {
 	}
 
 	// ── Tags ──────────────────────────────────────────────────────────────────
-	var tagUpserts []model.Tag
+	storedTagByID := map[string]model.Tag{}
+	for _, tag := range storedTags {
+		storedTagByID[tag.ID] = tag
+	}
+	var tagCandidates []model.Tag
 	for _, t := range req.Entities.Tags {
+		stored, exists := storedTagByID[t.ID]
+		if foreignTagIDs.Has(t.ID) || (exists && storedTagUpdatedAt[t.ID] >= now) {
+			rejected = append(rejected, staleRejection(t.ID, "tag"))
+			continue
+		}
 		if t.DeletedAt != nil {
-			storedDeletedAt, exists := storedTagDeletedAt[t.ID]
 			if !exists {
-				// A client-side create-and-delete that never reached the server
-				// has no tombstone to replicate. Refuse it rather than storing an
-				// unbounded, quota-free tombstone with a client-controlled time.
 				rejected = append(rejected, model.Rejected{ID: t.ID, Reason: "invalid_state", Type: "tag"})
 				continue
 			}
-			if storedDeletedAt == nil {
+			if stored.DeletedAt == nil {
 				deletedAt := now
 				t.DeletedAt = &deletedAt
 			} else {
-				// Preserve the original server tombstone timestamp so replaying a
-				// deletion cannot extend its retention window indefinitely.
-				t.DeletedAt = storedDeletedAt
+				// Replays must not extend the server's tombstone retention.
+				t.DeletedAt = stored.DeletedAt
 			}
 		}
-		if !tagQuota.Admit(t.ID, t.DeletedAt != nil, now) {
-			rejected = append(rejected, model.Rejected{ID: t.ID, Reason: "quota_exceeded", Type: "tag"})
-			continue
+		if t.ParentID == nil && exists {
+			t.ParentID = stored.ParentID
 		}
-		tagUpserts = append(tagUpserts, t)
+		tagCandidates = append(tagCandidates, explicitTagParent(t))
 	}
+	tagUpserts, tagRejected := selectTagUpserts(storedTags, tagCandidates, storedTagUpdatedAt, limits.MaxTags, now)
+	rejected = append(rejected, tagRejected...)
+
 	if len(tagUpserts) > 0 {
 		batch := &pgx.Batch{}
 		for _, t := range tagUpserts {
 			batch.Queue(`
-				INSERT INTO tags (id, user_id, name, color, seq, deleted_at, updated_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7)
+				INSERT INTO tags (id, user_id, name, color, seq, deleted_at, updated_at, parent_id)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''))
 				ON CONFLICT (id) DO UPDATE
-				  SET name=$3, color=$4, seq=$5, deleted_at=$6, updated_at=$7
+				  SET name=$3, color=$4, seq=$5, deleted_at=$6, updated_at=$7, parent_id=NULLIF($8,'')
 				WHERE tags.user_id = $2 AND tags.updated_at < $7`,
-				t.ID, userID, t.Name, t.Color, seq, t.DeletedAt, now)
+				t.ID, userID, t.Name, t.Color, seq, t.DeletedAt, now, tagParent(t))
 		}
 		br := tx.SendBatch(ctx, batch)
 		for _, t := range tagUpserts {
@@ -1212,7 +1194,7 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 
 	// Tags — model.Tag has no UpdatedAt field; omit updated_at from SELECT
 	tagRows, err := h.db.Query(ctx,
-		`SELECT id, user_id, name, color, seq, deleted_at
+		`SELECT id, user_id, name, COALESCE(color,''), seq, deleted_at, COALESCE(parent_id,'')
          FROM tags WHERE user_id=$1 AND seq>$2 ORDER BY seq ASC`,
 		userID, afterSeq)
 	if err != nil {
@@ -1222,7 +1204,7 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 	defer tagRows.Close()
 	for tagRows.Next() {
 		var t model.Tag
-		if err := tagRows.Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.Seq, &t.DeletedAt); err != nil {
+		if err := tagRows.Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.Seq, &t.DeletedAt, &t.ParentID); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "tag scan failed"})
 			return
 		}

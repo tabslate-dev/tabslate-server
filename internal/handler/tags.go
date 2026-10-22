@@ -4,14 +4,14 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/TabSlate-dev/TabSlate-server/billing"
 	"github.com/TabSlate-dev/TabSlate-server/db"
 	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
 	"github.com/TabSlate-dev/TabSlate-server/internal/model"
 	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type TagHandler struct {
@@ -28,175 +28,167 @@ func NewTagHandler(d *db.DB, hub pubsub.Hub, bp billing.Provider) *TagHandler {
 func (h *TagHandler) List(c *gin.Context) {
 	ctx := c.Request.Context()
 	userID := middleware.UserID(c)
-
-	rows, err := h.db.Query(ctx,
-		`SELECT id, user_id, name, color, seq FROM tags WHERE user_id=$1 AND deleted_at IS NULL`,
-		userID)
+	rows, err := h.db.Query(ctx, `SELECT id,user_id,name,COALESCE(color,''),seq,COALESCE(parent_id,'') FROM tags WHERE user_id=$1 AND deleted_at IS NULL`, userID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list tags"})
 		return
 	}
 	defer rows.Close()
-
 	items := []model.Tag{}
 	for rows.Next() {
-		var t model.Tag
-		rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.Seq)
-		items = append(items, t)
+		var tag model.Tag
+		if err := rows.Scan(&tag.ID, &tag.UserID, &tag.Name, &tag.Color, &tag.Seq, &tag.ParentID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list tags"})
+			return
+		}
+		items = append(items, tag)
+	}
+	if err := rows.Err(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list tags"})
+		return
 	}
 	c.JSON(http.StatusOK, items)
 }
 
 // POST /tags
-func (h *TagHandler) Create(c *gin.Context) {
-	ctx := c.Request.Context()
-	userID := middleware.UserID(c)
-
-	limits, err := h.billing.GetLimits(ctx, userID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
-		return
-	}
-
-	var req model.TagRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	id := uuid.NewString()
-
-	// See the analogous comment in workspaces.go Create: Serializable
-	// isolation plus checking quota inside this same transaction (instead
-	// of before it) closes the race where two concurrent creates both
-	// observe a below-limit count before either commits.
-	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tx begin failed"})
-		return
-	}
-	defer tx.Rollback(ctx)
-
-	if limits.MaxTags != -1 {
-		var count int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM tags WHERE user_id = $1 AND deleted_at IS NULL`, userID).Scan(&count); err != nil {
-			respondSyncDatabaseError(c, "tag quota check", userID, []string{id}, err)
-			return
-		}
-		if count >= limits.MaxTags {
-			c.JSON(http.StatusForbidden, gin.H{"error": "tag limit reached", "code": "quota_exceeded"})
-			return
-		}
-	}
-
-	seq, err := incrementSeq(ctx, tx, userID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "seq increment failed"})
-		return
-	}
-
-	now := time.Now().UnixMilli()
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO tags (id, user_id, name, color, seq, updated_at) VALUES ($1,$2,$3,$4,$5,$6)`,
-		id, userID, req.Name, req.Color, seq, now,
-	); err != nil {
-		respondSyncDatabaseError(c, "tag insert", userID, []string{id}, err)
-		return
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		respondSyncDatabaseError(c, "tag create commit", userID, []string{id}, err)
-		return
-	}
-
-	h.hub.Broadcast(userID, seq)
-	c.JSON(http.StatusCreated, model.Tag{ID: id, UserID: userID, Name: req.Name, Color: req.Color, Seq: seq})
-}
+func (h *TagHandler) Create(c *gin.Context) { h.write(c, true) }
 
 // PUT /tags/:id
-func (h *TagHandler) Update(c *gin.Context) {
+func (h *TagHandler) Update(c *gin.Context) { h.write(c, false) }
+
+func (h *TagHandler) write(c *gin.Context, create bool) {
 	ctx := c.Request.Context()
 	userID := middleware.UserID(c)
 	id := c.Param("id")
-
 	var req model.TagRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tag request"})
 		return
 	}
-
-	tx, err := h.db.Begin(ctx)
+	limit := -1
+	if create {
+		id = uuid.NewString()
+		limits, err := h.billing.GetLimits(ctx, userID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "quota check failed"})
+			return
+		}
+		limit = limits.MaxTags
+	}
+	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tx begin failed"})
+		respondSyncDatabaseError(c, "tag transaction begin", userID, []string{id}, err)
 		return
 	}
 	defer tx.Rollback(ctx)
-
+	// All graph writers share this user-sequence boundary before reading state.
 	seq, err := incrementSeq(ctx, tx, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "seq increment failed"})
+		respondSyncDatabaseError(c, "tag sequence increment", userID, []string{id}, err)
 		return
 	}
-
-	tag, err := tx.Exec(ctx,
-		`UPDATE tags SET name=$1, color=$2, seq=$3, updated_at=$4 WHERE id=$5 AND user_id=$6 AND deleted_at IS NULL`,
-		req.Name, req.Color, seq, time.Now().UnixMilli(), id, userID,
-	)
+	stored, _, err := loadOwnedTags(ctx, tx, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update tag"})
+		respondSyncDatabaseError(c, "tag graph query", userID, []string{id}, err)
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	tag := model.Tag{ID: id, UserID: userID, Name: req.Name, Color: req.Color, ParentID: req.ParentID, Seq: seq}
+	found := create
+	count := 0
+	for _, old := range stored {
+		if old.DeletedAt != nil {
+			continue
+		}
+		count++
+		if old.ID == id {
+			found = true
+			if tag.ParentID == nil {
+				tag.ParentID = old.ParentID
+			}
+		}
+	}
+	if !found {
 		c.JSON(http.StatusNotFound, gin.H{"error": "tag not found"})
 		return
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed"})
+	tag = explicitTagParent(tag)
+	if rejected := validateTagHierarchy(stored, []model.Tag{tag}); len(rejected) > 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tag", "reason": "invalid_field", "field": rejected[0].Field})
 		return
 	}
-
+	if create && limit != -1 && count >= limit {
+		c.JSON(http.StatusForbidden, gin.H{"error": "tag limit reached", "code": "quota_exceeded"})
+		return
+	}
+	now := time.Now().UnixMilli()
+	if create {
+		_, err = tx.Exec(ctx, `INSERT INTO tags(id,user_id,name,color,parent_id,seq,updated_at) VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7)`, id, userID, tag.Name, tag.Color, tagParent(tag), seq, now)
+	} else {
+		_, err = tx.Exec(ctx, `UPDATE tags SET name=$1,color=$2,parent_id=NULLIF($3,''),seq=$4,updated_at=$5 WHERE id=$6 AND user_id=$7 AND deleted_at IS NULL`, tag.Name, tag.Color, tagParent(tag), seq, now, id, userID)
+	}
+	if err != nil {
+		respondSyncDatabaseError(c, "tag write", userID, []string{id}, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		respondSyncDatabaseError(c, "tag write commit", userID, []string{id}, err)
+		return
+	}
 	h.hub.Broadcast(userID, seq)
-	c.JSON(http.StatusOK, gin.H{"id": id, "seq": seq})
+	status := http.StatusOK
+	if create {
+		status = http.StatusCreated
+	}
+	c.JSON(status, tag)
 }
 
-// DELETE /tags/:id  →  soft-delete
+// DELETE /tags/:id also promotes children for legacy REST callers.
 func (h *TagHandler) Delete(c *gin.Context) {
 	ctx := c.Request.Context()
 	userID := middleware.UserID(c)
 	id := c.Param("id")
-	now := time.Now().UnixMilli()
-
-	tx, err := h.db.Begin(ctx)
+	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tx begin failed"})
+		respondSyncDatabaseError(c, "tag delete begin", userID, []string{id}, err)
 		return
 	}
 	defer tx.Rollback(ctx)
-
 	seq, err := incrementSeq(ctx, tx, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "seq increment failed"})
+		respondSyncDatabaseError(c, "tag delete sequence", userID, []string{id}, err)
 		return
 	}
-
-	tag, err := tx.Exec(ctx,
-		`UPDATE tags SET deleted_at=$1, seq=$2, updated_at=$1 WHERE id=$3 AND user_id=$4 AND deleted_at IS NULL`,
-		now, seq, id, userID)
+	tags, _, err := loadOwnedTags(ctx, tx, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete tag"})
+		respondSyncDatabaseError(c, "tag delete graph query", userID, []string{id}, err)
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	found := false
+	for _, tag := range tags {
+		if tag.ID == id && tag.DeletedAt == nil {
+			found = true
+			break
+		}
+	}
+	if !found {
 		c.JSON(http.StatusNotFound, gin.H{"error": "tag not found"})
 		return
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "commit failed"})
+	now := time.Now().UnixMilli()
+	for _, child := range promoteDeletedTagChildren(tags, id) {
+		if _, err := tx.Exec(ctx, `UPDATE tags SET name=$1,parent_id=NULLIF($2,''),seq=$3,updated_at=$4 WHERE id=$5 AND user_id=$6 AND deleted_at IS NULL`, child.Name, tagParent(child), seq, now, child.ID, userID); err != nil {
+			respondSyncDatabaseError(c, "tag child promotion", userID, []string{id, child.ID}, err)
+			return
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tags SET deleted_at=$1,seq=$2,updated_at=$1 WHERE id=$3 AND user_id=$4 AND deleted_at IS NULL`, now, seq, id, userID); err != nil {
+		respondSyncDatabaseError(c, "tag delete", userID, []string{id}, err)
 		return
 	}
-
+	if err := tx.Commit(ctx); err != nil {
+		respondSyncDatabaseError(c, "tag delete commit", userID, []string{id}, err)
+		return
+	}
 	h.hub.Broadcast(userID, seq)
 	c.Status(http.StatusNoContent)
 }

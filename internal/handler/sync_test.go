@@ -1748,3 +1748,42 @@ func TestSyncPushRejectsUnknownDeletedTag(t *testing.T) {
 	})
 	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM tags WHERE id = 'unknown-deleted-tag'`, 0)
 }
+
+func TestSyncTagHierarchyTombstoneRetentionAndRootResponse(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "tag-retention@example.com", password: "password123"})
+	if _, err := testDB.Exec(t.Context(), `INSERT INTO tags(id,user_id,name,color,seq,updated_at) VALUES('old-tag',$1,'old/name','blue',1,1)`, userID); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(365 * 24 * time.Hour).UnixMilli()
+	before := time.Now().UnixMilli()
+	recorder := pushSync(t, testDB, userID, syncTestLimits(), model.SyncPushEntities{Tags: []model.Tag{{ID: "old-tag", Name: "old/name", DeletedAt: &future}}})
+	assertSyncStatusOK(t, recorder)
+	if rejected := decodeSyncPushResponse(t, recorder).Rejected; len(rejected) != 0 {
+		t.Fatal(rejected)
+	}
+	var stored int64
+	if err := testDB.QueryRow(t.Context(), `SELECT deleted_at FROM tags WHERE id='old-tag'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored < before || stored > time.Now().UnixMilli() {
+		t.Fatalf("client time persisted: %d", stored)
+	}
+	// Force a distinct later LWW timestamp without making the test sleep.
+	if _, err := testDB.Exec(t.Context(), `UPDATE tags SET updated_at=1 WHERE id='old-tag'`); err != nil {
+		t.Fatal(err)
+	}
+	recorder = pushSync(t, testDB, userID, syncTestLimits(), model.SyncPushEntities{Tags: []model.Tag{{ID: "old-tag", Name: "old/name", DeletedAt: &future}}})
+	assertSyncStatusOK(t, recorder)
+	if rejected := decodeSyncPushResponse(t, recorder).Rejected; len(rejected) != 0 {
+		t.Fatal(rejected)
+	}
+	response := pullSync(t, testDB, userID, 0)
+	if len(response.Entities.Tags) != 1 {
+		t.Fatalf("tags=%#v", response.Entities.Tags)
+	}
+	tag := response.Entities.Tags[0]
+	if tag.DeletedAt == nil || *tag.DeletedAt != stored || tag.ParentID == nil || *tag.ParentID != "" {
+		t.Fatalf("tombstone=%#v", tag)
+	}
+}

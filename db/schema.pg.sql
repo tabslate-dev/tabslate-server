@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 );
 
 CREATE TABLE IF NOT EXISTS tags (
+    parent_id  TEXT,
     id         TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name       TEXT NOT NULL,
@@ -300,3 +301,6 @@ ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS edited_at BIGINT;
 -- Bookmark cover: the page's og:image URL, which the extension reads when it
 -- saves the page. '' means no cover.
 ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
+
+-- Nullable for old records; no FK so sync tombstones can retain historical edges.
+ALTER TABLE tags ADD COLUMN IF NOT EXISTS parent_id TEXT;
