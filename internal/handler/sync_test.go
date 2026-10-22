@@ -17,6 +17,7 @@ import (
 	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
 	"github.com/TabSlate-dev/TabSlate-server/internal/model"
 	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/TabSlate-dev/TabSlate-server/internal/search"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 )
@@ -84,6 +85,18 @@ func pushSyncRequest(
 	request model.SyncPushRequest,
 ) *httptest.ResponseRecorder {
 	t.Helper()
+	return pushSyncRequestWithSearch(t, testDB, userID, limits, request, nil)
+}
+
+func pushSyncRequestWithSearch(
+	t *testing.T,
+	testDB *db.DB,
+	userID string,
+	limits billing.Limits,
+	request model.SyncPushRequest,
+	searchClient *search.Client,
+) *httptest.ResponseRecorder {
+	t.Helper()
 	body, err := json.Marshal(request)
 	if err != nil {
 		t.Fatalf("marshal sync request: %v", err)
@@ -96,7 +109,7 @@ func pushSyncRequest(
 	ginContext.Set(middleware.UserIDKey, userID)
 	hub := pubsub.NewInMemoryHub()
 	lifecycle := NewWorkspaceLifecycleService(testDB, hub, nil)
-	handler := NewSyncHandler(testDB, nil, hub, fixedLimitsProvider{limits: limits}, lifecycle)
+	handler := NewSyncHandler(testDB, searchClient, hub, fixedLimitsProvider{limits: limits}, lifecycle)
 	handler.Push(ginContext)
 	return recorder
 }

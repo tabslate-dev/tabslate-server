@@ -2,7 +2,9 @@ package handler
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +45,139 @@ func pushNotesBookmarks(t *testing.T, testDB *db.DB, userID string, bookmarks ..
 	recorder := pushSync(t, testDB, userID, syncTestLimits(), model.SyncPushEntities{Bookmarks: bookmarks})
 	assertSyncStatusOK(t, recorder)
 	return decodeSyncPushResponse(t, recorder)
+}
+
+// fakeSearchIndex stands in for MeiliSearch and records the documents the
+// handlers add, so tests can check what reaches the index.
+type fakeSearchIndex struct {
+	added chan []search.BookmarkDoc
+}
+
+func newFakeSearchIndex(t *testing.T) (*search.Client, *fakeSearchIndex) {
+	t.Helper()
+	index := &fakeSearchIndex{added: make(chan []search.BookmarkDoc, 16)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/tasks/") {
+			_, _ = io.WriteString(w, `{"uid":1,"indexUid":"bookmarks","status":"succeeded","type":"indexCreation","enqueuedAt":"2026-01-01T00:00:00Z"}`)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/indexes/bookmarks/documents" {
+			var docs []search.BookmarkDoc
+			_ = json.NewDecoder(r.Body).Decode(&docs)
+			index.added <- docs
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"taskUid":1,"indexUid":"bookmarks","status":"enqueued","type":"documentAdditionOrUpdate","enqueuedAt":"2026-01-01T00:00:00Z"}`)
+	}))
+	t.Cleanup(server.Close)
+	return search.New(server.URL, ""), index
+}
+
+// next waits for the handler's asynchronous upsert.
+func (index *fakeSearchIndex) next(t *testing.T) []search.BookmarkDoc {
+	t.Helper()
+	select {
+	case docs := <-index.added:
+		return docs
+	case <-time.After(5 * time.Second):
+		t.Fatal("no documents reached the search index")
+		return nil
+	}
+}
+
+func (index *fakeSearchIndex) expectNone(t *testing.T) {
+	t.Helper()
+	select {
+	case docs := <-index.added:
+		t.Fatalf("indexed %#v, want nothing", docs)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func pushIndexedBookmarks(t *testing.T, testDB *db.DB, userID string, searchClient *search.Client, bookmarks ...model.Bookmark) model.SyncPushResponse {
+	t.Helper()
+	recorder := pushSyncRequestWithSearch(t, testDB, userID, syncTestLimits(),
+		model.SyncPushRequest{Entities: model.SyncPushEntities{Bookmarks: bookmarks}}, searchClient)
+	assertSyncStatusOK(t, recorder)
+	return decodeSyncPushResponse(t, recorder)
+}
+
+// An older extension pushes no notes; the index must keep the stored ones.
+func TestSyncPushIndexesStoredNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-notes-index@example.com", password: "password123"})
+	searchClient, index := newFakeSearchIndex(t)
+	bookmark := model.Bookmark{ID: "indexed-notes", Title: "Indexed", URL: "https://indexed.example.com"}
+
+	withNotes := bookmark
+	withNotes.Notes = stringPtr("Stored note")
+	pushIndexedBookmarks(t, testDB, userID, searchClient, withNotes)
+	if docs := index.next(t); len(docs) != 1 || docs[0].Notes != "Stored note" {
+		t.Fatalf("indexed = %#v, want the pushed notes", docs)
+	}
+
+	allowNextBookmarkPush(t, testDB, bookmark.ID)
+	pushIndexedBookmarks(t, testDB, userID, searchClient, bookmark)
+	if docs := index.next(t); len(docs) != 1 || docs[0].Notes != "Stored note" {
+		t.Fatalf("indexed = %#v, want the stored notes for a push without notes", docs)
+	}
+}
+
+// A REST update without notes keeps them, in the index as in the table.
+func TestBookmarkRESTUpdateIndexesStoredNotes(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "bookmark-rest-index@example.com", password: "password123"})
+	collectionID := "rest-index-collection"
+	insertNotesCollection(t, testDB, userID, "rest-index-workspace", collectionID)
+	searchClient, index := newFakeSearchIndex(t)
+	handler := NewBookmarkHandler(testDB, searchClient, pubsub.NewInMemoryHub(), fixedLimitsProvider{limits: syncTestLimits()})
+
+	var created model.Bookmark
+	decodeHandlerResponse(t, performHandlerRequest(t, userID, http.MethodPost, "/bookmarks", marshalBookmarkRequest(t, model.BookmarkRequest{
+		CollectionID: &collectionID, Title: "Doc", URL: "https://doc.example.com", Notes: stringPtr("First note"),
+	}), handler.Create), http.StatusCreated, &created)
+	if docs := index.next(t); len(docs) != 1 || docs[0].Notes != "First note" {
+		t.Fatalf("indexed = %#v, want the created notes", docs)
+	}
+
+	recorder := performHandlerRequestWithParam(t, userID, http.MethodPut, "/bookmarks/"+created.ID,
+		marshalBookmarkRequest(t, model.BookmarkRequest{CollectionID: &collectionID, Title: "Doc renamed", URL: "https://doc.example.com"}),
+		"id", created.ID, handler.Update)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("update status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if docs := index.next(t); len(docs) != 1 || docs[0].Title != "Doc renamed" || docs[0].Notes != "First note" {
+		t.Fatalf("indexed = %#v, want the new title with the stored notes", docs)
+	}
+}
+
+// RETURNING notes must not let a push reach a row another user owns.
+func TestSyncPushOfAnotherUsersBookmarkIDChangesNothing(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	owner := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-notes-owner@example.com", password: "password123"})
+	other := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-notes-other@example.com", password: "password123"})
+	pushNotesBookmarks(t, testDB, owner, model.Bookmark{
+		ID: "shared-id", Title: "Owner", URL: "https://owner.example.com", Notes: stringPtr("Owner note"),
+	})
+	// Only the owner check may stop the next push, not the stale-time check.
+	allowNextBookmarkPush(t, testDB, "shared-id")
+	searchClient, index := newFakeSearchIndex(t)
+
+	response := pushIndexedBookmarks(t, testDB, other, searchClient, model.Bookmark{
+		ID: "shared-id", Title: "Other", URL: "https://other.example.com", Notes: stringPtr("Other note"),
+	})
+
+	assertRejected(t, response, staleRejection("shared-id", "bookmark"))
+	var storedUserID, storedTitle, storedNotes string
+	if err := testDB.QueryRow(t.Context(), `SELECT user_id, title, notes FROM bookmarks WHERE id = 'shared-id'`).
+		Scan(&storedUserID, &storedTitle, &storedNotes); err != nil {
+		t.Fatalf("read shared bookmark: %v", err)
+	}
+	if storedUserID != owner || storedTitle != "Owner" || storedNotes != "Owner note" {
+		t.Fatalf("stored = %s/%q/%q, want the owner's bookmark untouched", storedUserID, storedTitle, storedNotes)
+	}
+	index.expectNone(t)
 }
 
 func TestSyncPushStoresBookmarkNotesAndEditTime(t *testing.T) {
