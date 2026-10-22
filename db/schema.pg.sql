@@ -296,3 +296,7 @@ END $$;
 -- to updated_at for those.
 ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
 ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS edited_at BIGINT;
+
+-- Bookmark cover: the page's og:image URL, which the extension reads when it
+-- saves the page. '' means no cover.
+ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';

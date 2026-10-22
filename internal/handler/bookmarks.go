@@ -35,7 +35,7 @@ func (h *BookmarkHandler) List(c *gin.Context) {
 
 	query := `SELECT b.id, b.user_id, b.collection_id, b.title, b.url, b.favicon_url, b.description,
 	                 b.is_favorite, b.is_archived, b.is_trashed, b.position, b.seq, b.created_at, b.updated_at,
-	                 b.notes, b.edited_at
+	                 b.notes, b.edited_at, b.image_url
 	            FROM bookmarks b
 	            JOIN collections c ON c.id = b.collection_id AND c.user_id = b.user_id
 	            JOIN workspaces w ON w.id = c.workspace_id AND w.user_id = c.user_id
@@ -74,7 +74,7 @@ func (h *BookmarkHandler) List(c *gin.Context) {
 		var b model.Bookmark
 		if err := rows.Scan(&b.ID, &b.UserID, &b.CollectionID, &b.Title, &b.URL,
 			&b.FaviconURL, &b.Description, &b.IsFavorite, &b.IsArchived,
-			&b.IsTrashed, &b.Position, &b.Seq, &b.CreatedAt, &b.UpdatedAt, &b.Notes, &b.EditedAt); err != nil {
+			&b.IsTrashed, &b.Position, &b.Seq, &b.CreatedAt, &b.UpdatedAt, &b.Notes, &b.EditedAt, &b.ImageURL); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list bookmarks"})
 			return
 		}
@@ -101,6 +101,12 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 	var req model.BookmarkRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	imageURL := derefStr(req.ImageURL)
+	if imageURL != "" && !model.ValidBookmarkImageURL(imageURL) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid image_url"})
 		return
 	}
 
@@ -145,10 +151,10 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 	if req.CollectionID == nil || *req.CollectionID == "" {
 		tag, execErr := tx.Exec(ctx,
 			`INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url,
-			  description, is_favorite, is_archived, is_trashed, position, seq, created_at, updated_at, notes, edited_at)
-			 VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13,$12)`,
+			  description, is_favorite, is_archived, is_trashed, position, seq, created_at, updated_at, notes, edited_at, image_url)
+			 VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13,$12,$14)`,
 			id, userID, req.Title, req.URL, req.FaviconURL,
-			req.Description, req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now, notes,
+			req.Description, req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now, notes, imageURL,
 		)
 		if execErr != nil {
 			respondSyncDatabaseError(c, "bookmark insert", userID, []string{id}, execErr)
@@ -158,13 +164,13 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 	} else {
 		tag, execErr := tx.Exec(ctx,
 			`INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url,
-			  description, is_favorite, is_archived, is_trashed, position, seq, created_at, updated_at, notes, edited_at)
-			 SELECT $1,$2,c.id,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$13
+			  description, is_favorite, is_archived, is_trashed, position, seq, created_at, updated_at, notes, edited_at, image_url)
+			 SELECT $1,$2,c.id,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$13,$15
 			 FROM collections c
 			 JOIN workspaces w ON w.id=c.workspace_id AND w.user_id=c.user_id
 			 WHERE c.id=$3 AND c.user_id=$2 AND c.deleted_at IS NULL AND c.is_deleted=0 AND w.is_deleted=0`,
 			id, userID, req.CollectionID, req.Title, req.URL, req.FaviconURL,
-			req.Description, req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now, notes,
+			req.Description, req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now, notes, imageURL,
 		)
 		if execErr != nil {
 			respondSyncDatabaseError(c, "bookmark insert", userID, []string{id}, execErr)
@@ -201,7 +207,7 @@ func (h *BookmarkHandler) Create(c *gin.Context) {
 		Description: req.Description, IsFavorite: req.IsFavorite,
 		IsArchived: req.IsArchived, IsTrashed: boolToInt(req.IsTrashed),
 		Position: req.Position, Seq: seq, CreatedAt: now, UpdatedAt: now,
-		Notes: &notes, EditedAt: &now,
+		Notes: &notes, EditedAt: &now, ImageURL: &imageURL,
 	})
 }
 
@@ -214,6 +220,11 @@ func (h *BookmarkHandler) Update(c *gin.Context) {
 	var req model.BookmarkRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if req.ImageURL != nil && *req.ImageURL != "" && !model.ValidBookmarkImageURL(*req.ImageURL) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid image_url"})
 		return
 	}
 
@@ -232,13 +243,13 @@ func (h *BookmarkHandler) Update(c *gin.Context) {
 		return
 	}
 
-	// Absent notes keep the stored notes; the search document uses what is stored.
+	// Absent notes and image_url keep the stored values; the search document uses the stored notes.
 	var storedNotes string
 	err = tx.QueryRow(ctx,
 		`UPDATE bookmarks b
 		 SET collection_id=$1, title=$2, url=$3, favicon_url=$4, description=$5,
 		     is_favorite=$6, is_archived=$7, is_trashed=$8, position=$9, seq=$10, updated_at=$11,
-		     notes=COALESCE($14::text, b.notes), edited_at=$11
+		     notes=COALESCE($14::text, b.notes), edited_at=$11, image_url=COALESCE($15::text, b.image_url)
 		 FROM collections current_c
 		 JOIN workspaces current_w ON current_w.id=current_c.workspace_id AND current_w.user_id=current_c.user_id,
 		 collections target_c
@@ -250,7 +261,7 @@ func (h *BookmarkHandler) Update(c *gin.Context) {
 		   AND target_c.deleted_at IS NULL AND target_c.is_deleted=0 AND target_w.is_deleted=0
 		 RETURNING b.notes`,
 		req.CollectionID, req.Title, req.URL, req.FaviconURL, req.Description,
-		req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now, id, userID, req.Notes,
+		req.IsFavorite, req.IsArchived, boolToInt(req.IsTrashed), req.Position, seq, now, id, userID, req.Notes, req.ImageURL,
 	).Scan(&storedNotes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "bookmark not found"})

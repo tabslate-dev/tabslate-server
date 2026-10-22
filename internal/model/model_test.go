@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -46,5 +47,28 @@ func TestSyncWorkspaceMutationJSON(t *testing.T) {
 	}
 	if versionless.ProtocolVersion != 0 {
 		t.Fatalf("versionless protocol_version = %d, want 0", versionless.ProtocolVersion)
+	}
+}
+
+func TestValidBookmarkImageURL(t *testing.T) {
+	prefix := "https://example.com/"
+	atLimit := prefix + strings.Repeat("a", MaxBookmarkImageURLLength-len(prefix))
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"https://cdn.example.com/cover.png", true},
+		{"http://example.com/a.jpg?size=1200", true},
+		{atLimit, true},
+		{atLimit + "a", false},
+		{"/relative/cover.png", false},
+		{"javascript:alert(1)", false},
+		{"data:image/png;base64,AAAA", false},
+		{"ftp://example.com/cover.png", false},
+		{"https://", false},
+	} {
+		if got := ValidBookmarkImageURL(tc.raw); got != tc.want {
+			t.Errorf("ValidBookmarkImageURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }

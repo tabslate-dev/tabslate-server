@@ -128,6 +128,7 @@ TabSlate-server/
 - **永久删除三态**：bookmarks 的 `is_trashed INT`、collections/groups/**workspaces** 的 `is_deleted INT`：`0`=active，`1`=soft-deleted（回收站/保留期），`2`=permanently deleted（墓碑）。客户端 `permanentlyDelete*` 推送 state=2；Pull 响应原样返回 state=2 记录供其他设备同步删除。**服务端级联**：Push 处理 collection `is_deleted=2` 时，服务端自动将该集合下所有 `is_trashed < 2` 的书签更新为 `is_trashed=2`（防止客户端未推送书签 tombstone 时产生孤儿书签）。Workspace 的三态转换（含其 collections/bookmarks/groups 的级联可见性）由 `WorkspaceLifecycleService` 独立管理，见下文「Workspace 生命周期」——这是本次工作区管理重构新增的、workspaces 表特有的行为，其它四张表仍是本节描述的扁平三态
 - **冲突解决（LWW）**：`ON CONFLICT (id) DO UPDATE ... WHERE updated_at < EXCLUDED.updated_at`，时间戳较大者胜出
 - **书签备注与编辑时间**：`notes` 与 `edited_at` 是可选字段。Push 未携带 `notes`（旧扩展）时保留库中备注，未携带 `edited_at` 时写入服务端时间；`notes` 超过 10,000 字符（rune）时该书签以 `invalid_field` 拒绝。upsert `RETURNING notes`，搜索文档始终使用库中备注。`updated_at` 仍只用于 LWW，不受 `edited_at` 影响。Pull 与 REST 读取都返回两个字段；REST 更新未携带 `notes` 时保留原值
+- **书签封面**：`image_url` 是可选字段，规则与 `notes` 相同：Push 或 REST 更新未携带时保留库中值，空字符串清除；非空值必须是不超过 2,048 字符的绝对 http(s) 地址，否则该书签以 `invalid_field` 拒绝（REST 为 400）。Pull 与 REST 读取都返回该字段。
 
 ### Push 流程
 
@@ -336,7 +337,7 @@ currentSeq(ctx, d *db.DB, userID) (int64, error)
 | `user_sync_seq` | user_id PK, seq BIGINT | 每用户同步序列计数器 |
 | `workspaces` | id, user_id, seq, deleted_at, **is_deleted INT**, **deletion_model SMALLINT** | `is_deleted`: 0/1/2 三态（详见「Workspace 生命周期」）；`deletion_model`: `0`=legacy（子实体已级联软删除）、`1`=parent-tombstone（默认，子实体行不受影响，仅 workspace 行改变）；CHECK 约束 `is_deleted IN (0,1,2)`、`deletion_model IN (0,1)`；state=2 时 `name/icon/color/position` 已被 `applyWorkspacePurge` 清空为墓碑形状 |
 | `collections` | id, user_id, workspace_id, seq, deleted_at, archived_at, **is_deleted INT** | `archived_at` 非空 = 已归档；`is_deleted`: 0/1/2 三态 |
-| `bookmarks` | id, user_id, collection_id, seq, deleted_at, tag_ids text[], **is_trashed INT**, notes TEXT, edited_at BIGINT | `is_trashed`: 0/1/2 三态；`tag_ids` 存书签关联的 Tag ID 数组；`notes` 纯文本备注（`NOT NULL DEFAULT ''`，最多 10,000 字符）；`edited_at` 客户端上报的最后编辑时间（Unix ms，旧行为 NULL） |
+| `bookmarks` | id, user_id, collection_id, seq, deleted_at, tag_ids text[], **is_trashed INT**, notes TEXT, edited_at BIGINT, image_url TEXT | `is_trashed`: 0/1/2 三态；`tag_ids` 存书签关联的 Tag ID 数组；`notes` 纯文本备注（`NOT NULL DEFAULT ''`，最多 10,000 字符）；`edited_at` 客户端上报的最后编辑时间（Unix ms，旧行为 NULL）；`image_url` 封面地址（`NOT NULL DEFAULT ''`，最多 2,048 字符） |
 | `tags` | id, user_id, seq, deleted_at, updated_at | 含同步字段（updated_at 用于 LWW） |
 | `groups` | id, user_id, workspace_id, seq, deleted_at, **is_deleted INT** | `is_deleted`: 0/1/2 三态；软删除保留行 |
 | `group_tabs` | id, group_id FK→groups, title, url, favicon, position | 组内 tab；ON DELETE CASCADE；无 seq，整体快照替换 |

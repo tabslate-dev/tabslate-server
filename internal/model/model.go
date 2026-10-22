@@ -1,5 +1,10 @@
 package model
 
+import (
+	"net/url"
+	"unicode/utf8"
+)
+
 // Plan represents a user subscription tier.
 type Plan string
 
@@ -68,6 +73,22 @@ type Collection struct {
 // MaxBookmarkNotesLength is the longest note a bookmark may carry, in characters.
 const MaxBookmarkNotesLength = 10000
 
+// MaxBookmarkImageURLLength is the longest cover URL a bookmark may carry, in characters.
+const MaxBookmarkImageURLLength = 2048
+
+// ValidBookmarkImageURL reports whether a non-empty cover URL is an absolute
+// http or https URL within MaxBookmarkImageURLLength.
+func ValidBookmarkImageURL(raw string) bool {
+	if utf8.RuneCountInString(raw) > MaxBookmarkImageURLLength {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	return parsed.Scheme == "http" || parsed.Scheme == "https"
+}
+
 // Bookmark is a saved URL.
 type Bookmark struct {
 	ID           string   `json:"id"`
@@ -90,6 +111,9 @@ type Bookmark struct {
 	Notes *string `json:"notes,omitempty"`
 	// EditedAt is the client-reported Unix ms of the user's last edit; nil for rows that predate it.
 	EditedAt *int64 `json:"edited_at,omitempty"`
+	// ImageURL is the page's og:image URL; nil when a client did not send it,
+	// and such writes keep the stored cover.
+	ImageURL *string `json:"image_url,omitempty"`
 }
 
 // Tag is a label that can be applied to bookmarks.
@@ -200,6 +224,7 @@ type BookmarkRequest struct {
 	FaviconURL   string  `json:"favicon_url"`
 	Description  string  `json:"description"`
 	Notes        *string `json:"notes"       binding:"omitempty,max=10000"`
+	ImageURL     *string `json:"image_url"   binding:"omitempty,max=2048"`
 	IsFavorite   bool    `json:"is_favorite"`
 	IsArchived   bool    `json:"is_archived"`
 	IsTrashed    bool    `json:"is_trashed"`

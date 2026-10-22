@@ -841,6 +841,12 @@ func (h *SyncHandler) Push(c *gin.Context) {
 			})
 			continue
 		}
+		if bookmark.ImageURL != nil && *bookmark.ImageURL != "" && !model.ValidBookmarkImageURL(*bookmark.ImageURL) {
+			rejected = append(rejected, model.Rejected{
+				ID: bookmark.ID, Reason: model.RejectionReasonInvalidField, Type: "bookmark",
+			})
+			continue
+		}
 		if dependency := classifyParentRejection(
 			bookmark.ID, "bookmark", bookmark.CollectionID, "collection", true,
 			ownedCollectionIDs, acceptedCollectionIDs, unavailableCollectionIDs,
@@ -863,22 +869,23 @@ func (h *SyncHandler) Push(c *gin.Context) {
 			if tagIDs == nil {
 				tagIDs = []string{}
 			}
-			// A push without notes (an extension that predates them) keeps the
-			// stored notes; a push without edited_at records the server time.
+			// A push without notes or image_url (an extension that predates them)
+			// keeps the stored values; a push without edited_at records the server time.
 			batch.Queue(`
 				INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url, description,
 				                       is_favorite, is_archived, is_trashed, position, seq, deleted_at, created_at, updated_at, tag_ids,
-				                       notes, edited_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,COALESCE($16::text, ''),COALESCE($17::bigint, $14))
+				                       notes, edited_at, image_url)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,COALESCE($16::text, ''),COALESCE($17::bigint, $14),COALESCE($18::text, ''))
 				ON CONFLICT (id) DO UPDATE
 				  SET collection_id=$3, title=$4, url=$5, favicon_url=$6, description=$7,
 				      is_favorite=$8, is_archived=$9, is_trashed=$10, position=$11, seq=$12, deleted_at=$13, updated_at=$14, tag_ids=$15,
-				      notes=COALESCE($16::text, bookmarks.notes), edited_at=COALESCE($17::bigint, $14)
+				      notes=COALESCE($16::text, bookmarks.notes), edited_at=COALESCE($17::bigint, $14),
+				      image_url=COALESCE($18::text, bookmarks.image_url)
 				WHERE bookmarks.user_id = $2 AND bookmarks.updated_at < $14
 				RETURNING notes`,
 				bm.ID, userID, bm.CollectionID, bm.Title, bm.URL, bm.FaviconURL, bm.Description,
 				bm.IsFavorite, bm.IsArchived, bm.IsTrashed, bm.Position, seq, bm.DeletedAt, now, tagIDs,
-				bm.Notes, bm.EditedAt)
+				bm.Notes, bm.EditedAt, bm.ImageURL)
 		}
 		br := tx.SendBatch(ctx, batch)
 		for _, bm := range bookmarkUpserts {
@@ -1171,7 +1178,7 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 	bmRows, err := h.db.Query(ctx,
 		`SELECT id, user_id, collection_id, title, url, favicon_url, description,
                 is_favorite, is_archived, is_trashed, tag_ids, position, seq, deleted_at, created_at, updated_at,
-                notes, edited_at
+                notes, edited_at, image_url
          FROM bookmarks WHERE user_id=$1 AND seq>$2 ORDER BY seq ASC`,
 		userID, afterSeq)
 	if err != nil {
@@ -1183,7 +1190,7 @@ func (h *SyncHandler) Pull(c *gin.Context) {
 		var bm model.Bookmark
 		if err := bmRows.Scan(&bm.ID, &bm.UserID, &bm.CollectionID, &bm.Title, &bm.URL, &bm.FaviconURL,
 			&bm.Description, &bm.IsFavorite, &bm.IsArchived, &bm.IsTrashed, &bm.TagIDs, &bm.Position,
-			&bm.Seq, &bm.DeletedAt, &bm.CreatedAt, &bm.UpdatedAt, &bm.Notes, &bm.EditedAt); err != nil {
+			&bm.Seq, &bm.DeletedAt, &bm.CreatedAt, &bm.UpdatedAt, &bm.Notes, &bm.EditedAt, &bm.ImageURL); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "bookmark scan failed"})
 			return
 		}

@@ -300,6 +300,7 @@ h.db.QueryRowContext(ctx, h.db.Rebind(`SELECT * FROM users WHERE email = ?`), em
 - **Tag 模型缺少 UpdatedAt**：`model.Tag` 结构体无 `UpdatedAt` 字段，Pull handler 的 tag SELECT 因此只取 6 列（无 `updated_at`）；LWW 通过 `seq` 而非 `updated_at` 实现。
 - **Bookmark tag_ids**：`bookmarks` 表有 `tag_ids text[] NOT NULL DEFAULT '{}'` 列，存储该书签关联的 Tag ID 数组。`model.Bookmark.TagIDs []string` 对应此列；Push upsert 和 Pull SELECT 均包含 `tag_ids`；pgx 原生支持 `[]string ↔ text[]` 扫描，无需额外包。
 - **Bookmark notes / edited_at**：`bookmarks.notes TEXT NOT NULL DEFAULT ''`、`bookmarks.edited_at BIGINT`（可空）。`model.Bookmark.Notes *string` / `EditedAt *int64`，nil 表示客户端未发送：Push 与 REST 更新未发送 `notes` 时保留库中值（`COALESCE`），未发送 `edited_at` 时写服务端时间；超过 `model.MaxBookmarkNotesLength`（10,000 rune）的 Push 以 `invalid_field` 拒绝，REST 由 `binding:"max=10000"` 返回 400。搜索文档（sync push、REST、workspace 恢复、`cmd/reindex`）都使用库中备注。
+- **Bookmark cover (image_url)**：`bookmarks.image_url TEXT NOT NULL DEFAULT ''`，扩展保存网页时读取的 `og:image` 地址。`model.Bookmark.ImageURL *string`，nil 表示客户端未发送：Push 与 REST 更新未发送时保留库中值，空字符串清除封面；非空值必须是绝对 http(s) 地址且不超过 `model.MaxBookmarkImageURLLength`（2,048 字符），由 `model.ValidBookmarkImageURL` 校验，否则 Push 以 `invalid_field` 拒绝该书签、REST 返回 400。Pull 与 REST 读取总是返回该字段；不进入搜索索引。
 
 ---
 
