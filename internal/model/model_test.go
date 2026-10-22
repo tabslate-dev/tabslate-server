@@ -53,6 +53,7 @@ func TestSyncWorkspaceMutationJSON(t *testing.T) {
 func TestValidBookmarkImageURL(t *testing.T) {
 	prefix := "https://example.com/"
 	atLimit := prefix + strings.Repeat("a", MaxBookmarkImageURLLength-len(prefix))
+	multibyteAtLimit := prefix + strings.Repeat("图", MaxBookmarkImageURLLength-len(prefix))
 	for _, tc := range []struct {
 		raw  string
 		want bool
@@ -61,6 +62,8 @@ func TestValidBookmarkImageURL(t *testing.T) {
 		{"http://example.com/a.jpg?size=1200", true},
 		{atLimit, true},
 		{atLimit + "a", false},
+		{multibyteAtLimit, true},
+		{multibyteAtLimit + "图", false},
 		{"/relative/cover.png", false},
 		{"javascript:alert(1)", false},
 		{"data:image/png;base64,AAAA", false},
