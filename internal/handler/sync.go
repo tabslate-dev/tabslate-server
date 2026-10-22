@@ -54,6 +54,12 @@ func (h *SyncHandler) Push(c *gin.Context) {
 
 	var req model.SyncPushRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		// The route caps the body (app/server.go); an oversized push is 413, like too many entities.
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("request body too large (max %d bytes)", maxErr.Limit)})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}

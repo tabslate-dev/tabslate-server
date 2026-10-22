@@ -114,6 +114,44 @@ func pushSyncRequestWithSearch(
 	return recorder
 }
 
+// app/server.go caps the /sync/push body with http.MaxBytesReader. A body over
+// the cap must answer 413, as a push with too many entities does, not 400.
+func TestSyncPushOversizedBodyIsRequestEntityTooLarge(t *testing.T) {
+	testDB := openSyncTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{email: "sync-push-too-large@example.com", password: "password123"})
+	const pushBodyCap = 512 * 1024 // as app/server.go sets for /sync/push
+	note := string(bytes.Repeat([]byte("a"), 9_000))
+	bookmarks := make([]model.Bookmark, 0, 64)
+	for index := range 64 {
+		bookmarks = append(bookmarks, model.Bookmark{
+			ID: fmt.Sprintf("oversized-%d", index), Title: "Large", URL: "https://large.example.com", Notes: &note,
+		})
+	}
+	body, err := json.Marshal(model.SyncPushRequest{Entities: model.SyncPushEntities{Bookmarks: bookmarks}})
+	if err != nil {
+		t.Fatalf("marshal oversized push: %v", err)
+	}
+	if len(body) <= pushBodyCap {
+		t.Fatalf("body = %d bytes, want more than %d", len(body), pushBodyCap)
+	}
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ginContext, _ := gin.CreateTestContext(recorder)
+	ginContext.Request = httptest.NewRequest(http.MethodPost, "/sync/push", bytes.NewReader(body))
+	ginContext.Request.Header.Set("Content-Type", "application/json")
+	ginContext.Request.Body = http.MaxBytesReader(recorder, ginContext.Request.Body, pushBodyCap)
+	ginContext.Set(middleware.UserIDKey, userID)
+	hub := pubsub.NewInMemoryHub()
+	handler := NewSyncHandler(testDB, nil, hub, fixedLimitsProvider{limits: syncTestLimits()}, NewWorkspaceLifecycleService(testDB, hub, nil))
+	handler.Push(ginContext)
+
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d body=%s, want 413", recorder.Code, recorder.Body.String())
+	}
+	assertEntityCount(t, testDB, `SELECT COUNT(*) FROM bookmarks WHERE id LIKE 'oversized-%'`, 0)
+}
+
 func decodeSyncPushResponse(t *testing.T, recorder *httptest.ResponseRecorder) model.SyncPushResponse {
 	t.Helper()
 	var response model.SyncPushResponse

@@ -134,7 +134,7 @@ TabSlate-server/
 
 ```
 POST /sync/push  →  SyncHandler.Push
-  1. 解析请求体（最大 512KB，`protocol_version` 省略/0 = legacy 客户端；实体数量上限 1000）
+  1. 解析请求体（最大 512KB，超限返回 413；`protocol_version` 省略/0 = legacy 客户端；实体数量上限 1000，超限同样返回 413）
   2. 开启 Serializable 事务
   3. 调用 `billing.GetLimits()` 获取配额上限（事务外，结果复用于全部循环）；对 quota 受限类型（workspaces/collections/groups）在事务内**预取**所有活跃实体 ID 到内存 map（每类型一条查询，仅当 push payload 中有该类型时触发）；后续逐实体检查 `count >= limit` 时在 O(1) map 内完成，避免 per-entity COUNT（已消除 O(n) 查询风暴）
   4. incrementSeq → 本次 push 唯一的新 seq（无论后续多少实体被拒绝，只增一次）
@@ -159,6 +159,7 @@ POST /sync/push  →  SyncHandler.Push
        model.RejectionReasonWorkspaceDeleted     = "workspace_deleted"     — 父 workspace 处于 state 1（回收站/保留期）
        model.RejectionReasonParentDeleted        = "parent_deleted"       — 同上，用于非 workspace 顶层实体的父链
        model.RejectionReasonPermanentlyDeleted   = "permanently_deleted"  — 目标或父链已在 state 2（终态墓碑）
+       model.RejectionReasonInvalidField         = "invalid_field"        — 书签字段超限：notes 超过 10,000 rune，或 image_url 不是合法的 http(s) 地址
 ```
 
 ### Pull 流程
