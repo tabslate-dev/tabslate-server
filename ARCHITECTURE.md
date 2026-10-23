@@ -159,7 +159,7 @@ POST /sync/push  →  SyncHandler.Push
        model.RejectionReasonWorkspaceDeleted     = "workspace_deleted"     — 父 workspace 处于 state 1（回收站/保留期）
        model.RejectionReasonParentDeleted        = "parent_deleted"       — 同上，用于非 workspace 顶层实体的父链
        model.RejectionReasonPermanentlyDeleted   = "permanently_deleted"  — 目标或父链已在 state 2（终态墓碑）
-       model.RejectionReasonInvalidField         = "invalid_field"        — 书签字段超限：notes 超过 10,000 rune，或 image_url 不是合法的 http(s) 地址
+       model.RejectionReasonInvalidField         = "invalid_field"        — 书签字段超限：notes 超过 10,000 rune，或 image_url 不是合法的 http(s) 地址；标签层级字段校验失败（如 field="parent_id" 超过 5 层深度、成环、或引用无效父标签）
 ```
 
 ### Pull 流程
@@ -339,7 +339,7 @@ currentSeq(ctx, d *db.DB, userID) (int64, error)
 | `workspaces` | id, user_id, seq, deleted_at, **is_deleted INT**, **deletion_model SMALLINT** | `is_deleted`: 0/1/2 三态（详见「Workspace 生命周期」）；`deletion_model`: `0`=legacy（子实体已级联软删除）、`1`=parent-tombstone（默认，子实体行不受影响，仅 workspace 行改变）；CHECK 约束 `is_deleted IN (0,1,2)`、`deletion_model IN (0,1)`；state=2 时 `name/icon/color/position` 已被 `applyWorkspacePurge` 清空为墓碑形状 |
 | `collections` | id, user_id, workspace_id, seq, deleted_at, archived_at, **is_deleted INT** | `archived_at` 非空 = 已归档；`is_deleted`: 0/1/2 三态 |
 | `bookmarks` | id, user_id, collection_id, seq, deleted_at, tag_ids text[], **is_trashed INT**, notes TEXT, edited_at BIGINT, image_url TEXT | `is_trashed`: 0/1/2 三态；`tag_ids` 存书签关联的 Tag ID 数组；`notes` 纯文本备注（`NOT NULL DEFAULT ''`，最多 10,000 字符）；`edited_at` 客户端上报的最后编辑时间（Unix ms，旧行为 NULL）；`image_url` 封面地址（`NOT NULL DEFAULT ''`，最多 2,048 字符） |
-| `tags` | id, user_id, seq, deleted_at, updated_at | 含同步字段（updated_at 用于 LWW） |
+| `tags` | id, user_id, seq, deleted_at, updated_at, parent_id | 含同步字段与层级 parent_id（updated_at 用于 LWW） |
 | `groups` | id, user_id, workspace_id, seq, deleted_at, **is_deleted INT** | `is_deleted`: 0/1/2 三态；软删除保留行 |
 | `group_tabs` | id, group_id FK→groups, title, url, favicon, position | 组内 tab；ON DELETE CASCADE；无 seq，整体快照替换 |
 | `refresh_tokens` | token_hash, user_id, expires_at | SHA-256 哈希存储，使用后轮换 |
