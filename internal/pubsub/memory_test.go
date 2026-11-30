@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
 )
 
 func TestInMemoryHubTrySubscribeHonorsLimitAtomically(t *testing.T) {

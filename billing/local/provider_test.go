@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/TabSlate-dev/TabSlate-server/billing"
+	"github.com/tabslate-dev/tabslate-server/billing"
 )
 
 var _ billing.Provider = (*Provider)(nil)

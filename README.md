@@ -20,9 +20,9 @@ The bundled `docker-compose.yml` terminates TLS with [Caddy](https://caddyfile.c
 
 2. Download the `docker-compose.yml`, `Caddyfile`, and `.env.example` files:
    ```bash
-   curl -O https://raw.githubusercontent.com/TabSlate-dev/TabSlate-server/main/docker-compose.yml
-   curl -O https://raw.githubusercontent.com/TabSlate-dev/TabSlate-server/main/Caddyfile
-   curl -o .env https://raw.githubusercontent.com/TabSlate-dev/TabSlate-server/main/.env.example
+   curl -O https://raw.githubusercontent.com/tabslate-dev/tabslate-server/main/docker-compose.yml
+   curl -O https://raw.githubusercontent.com/tabslate-dev/tabslate-server/main/Caddyfile
+   curl -o .env https://raw.githubusercontent.com/tabslate-dev/tabslate-server/main/.env.example
    ```
 
 3. Edit the `.env` file: set `DOMAIN` to that hostname, and configure the remaining environment variables (see [Dependencies & Environment Variables](#dependencies--environment-variables)).

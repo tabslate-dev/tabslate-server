@@ -1,4 +1,4 @@
-module github.com/TabSlate-dev/TabSlate-server
+module github.com/tabslate-dev/tabslate-server
 
 go 1.25.0
 
@@ -13,6 +13,7 @@ require (
 	github.com/meilisearch/meilisearch-go v0.36.2
 	github.com/redis/go-redis/v9 v9.19.0
 	golang.org/x/crypto v0.50.0
+	golang.org/x/text v0.36.0
 )
 
 require (
@@ -50,6 +51,5 @@ require (
 	golang.org/x/net v0.53.0 // indirect
 	golang.org/x/sync v0.20.0 // indirect
 	golang.org/x/sys v0.43.0 // indirect
-	golang.org/x/text v0.36.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )

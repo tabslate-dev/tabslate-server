@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/model"
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
 )
 
 func readStoredBookmarkImageURL(t *testing.T, testDB *db.DB, bookmarkID string) string {

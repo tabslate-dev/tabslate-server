@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/billing"
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
-	"github.com/TabSlate-dev/TabSlate-server/internal/store"
+	"github.com/tabslate-dev/tabslate-server/billing"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/middleware"
+	"github.com/tabslate-dev/tabslate-server/internal/store"
 	"github.com/gin-gonic/gin"
 )
 

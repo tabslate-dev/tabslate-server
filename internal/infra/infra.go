@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
-	"github.com/TabSlate-dev/TabSlate-server/internal/ratelimit"
-	"github.com/TabSlate-dev/TabSlate-server/internal/store"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/internal/ratelimit"
+	"github.com/tabslate-dev/tabslate-server/internal/store"
 	"github.com/redis/go-redis/v9"
 )
 

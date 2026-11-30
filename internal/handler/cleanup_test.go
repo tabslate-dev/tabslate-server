@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/billing"
-	"github.com/TabSlate-dev/TabSlate-server/billing/local"
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/mailer"
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/billing"
+	"github.com/tabslate-dev/tabslate-server/billing/local"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/mailer"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
 )
 
 func TestCleanup_WorkspaceRetentionExpiresByPlan(t *testing.T) {

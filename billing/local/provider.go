@@ -7,8 +7,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/TabSlate-dev/TabSlate-server/billing"
-	"github.com/TabSlate-dev/TabSlate-server/db"
+	"github.com/tabslate-dev/tabslate-server/billing"
+	"github.com/tabslate-dev/tabslate-server/db"
 )
 
 var _ billing.Provider = (*Provider)(nil)

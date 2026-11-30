@@ -7,9 +7,9 @@ import (
 	"syscall"
 
 	"github.com/joho/godotenv"
-	"github.com/TabSlate-dev/TabSlate-server/app"
-	"github.com/TabSlate-dev/TabSlate-server/billing/local"
-	"github.com/TabSlate-dev/TabSlate-server/db"
+	"github.com/tabslate-dev/tabslate-server/app"
+	"github.com/tabslate-dev/tabslate-server/billing/local"
+	"github.com/tabslate-dev/tabslate-server/db"
 )
 
 func main() {

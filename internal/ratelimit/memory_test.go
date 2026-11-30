@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/ratelimit"
+	"github.com/tabslate-dev/tabslate-server/internal/ratelimit"
 )
 
 func TestInMemoryLimiter_Allow_UnderLimit(t *testing.T) {

@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
-	"github.com/TabSlate-dev/TabSlate-server/internal/store"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/internal/store"
 	"github.com/gin-gonic/gin"
 )
 

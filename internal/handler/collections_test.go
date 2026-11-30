@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
 )
 
 // TestCollectionDeleteSetsIsDeleted covers a bug where REST DELETE

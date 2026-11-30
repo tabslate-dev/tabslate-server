@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
-	"github.com/TabSlate-dev/TabSlate-server/internal/model"
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/internal/middleware"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
 	"github.com/gin-gonic/gin"
 )
 

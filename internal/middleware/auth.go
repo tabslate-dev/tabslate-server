@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/auth"
-	"github.com/TabSlate-dev/TabSlate-server/internal/authstate"
+	"github.com/tabslate-dev/tabslate-server/internal/auth"
+	"github.com/tabslate-dev/tabslate-server/internal/authstate"
 	"github.com/gin-gonic/gin"
 )
 

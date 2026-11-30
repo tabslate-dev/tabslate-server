@@ -17,9 +17,9 @@ import (
 	"log"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/app"
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/search"
+	"github.com/tabslate-dev/tabslate-server/app"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/search"
 	"github.com/joho/godotenv"
 	meilisearch "github.com/meilisearch/meilisearch-go"
 )

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/model"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
 )
 
 func hierarchyParent(value string) *string { return &value }

@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/model"
-	"github.com/TabSlate-dev/TabSlate-server/internal/pubsub"
-	"github.com/TabSlate-dev/TabSlate-server/internal/search"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
+	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
+	"github.com/tabslate-dev/tabslate-server/internal/search"
 )
 
 type storedBookmarkNotes struct {

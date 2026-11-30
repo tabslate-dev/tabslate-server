@@ -7,11 +7,11 @@ import (
 	"log"
 	"time"
 
-	"github.com/TabSlate-dev/TabSlate-server/billing"
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/mailer"
-	"github.com/TabSlate-dev/TabSlate-server/internal/model"
-	"github.com/TabSlate-dev/TabSlate-server/internal/search"
+	"github.com/tabslate-dev/tabslate-server/billing"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/mailer"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
+	"github.com/tabslate-dev/tabslate-server/internal/search"
 	"github.com/jackc/pgx/v5"
 )
 

@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/TabSlate-dev/TabSlate-server/internal/model"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"

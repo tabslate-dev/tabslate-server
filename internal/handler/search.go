@@ -4,9 +4,9 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/middleware"
-	"github.com/TabSlate-dev/TabSlate-server/internal/search"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/middleware"
+	"github.com/tabslate-dev/tabslate-server/internal/search"
 	"github.com/gin-gonic/gin"
 )
 

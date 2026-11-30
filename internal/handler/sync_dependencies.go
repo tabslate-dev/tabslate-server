@@ -1,6 +1,6 @@
 package handler
 
-import "github.com/TabSlate-dev/TabSlate-server/internal/model"
+import "github.com/tabslate-dev/tabslate-server/internal/model"
 
 type entityIDSet map[string]struct{}
 type parentAvailability map[string]string

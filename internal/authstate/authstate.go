@@ -7,8 +7,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/TabSlate-dev/TabSlate-server/db"
-	"github.com/TabSlate-dev/TabSlate-server/internal/store"
+	"github.com/tabslate-dev/tabslate-server/db"
+	"github.com/tabslate-dev/tabslate-server/internal/store"
 	"github.com/jackc/pgx/v5"
 )
 
