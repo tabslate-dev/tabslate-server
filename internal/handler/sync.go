@@ -729,10 +729,11 @@ func (h *SyncHandler) Push(c *gin.Context) {
 		batch := &pgx.Batch{}
 		for _, col := range colUpserts {
 			batch.Queue(`
-				INSERT INTO collections (id, user_id, workspace_id, name, icon, position, seq, deleted_at, archived_at, is_deleted, created_at, updated_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+				INSERT INTO collections (id, user_id, workspace_id, name, icon, position, seq, deleted_at, archived_at, is_deleted, created_at, updated_at, purged_at)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,CASE WHEN $10 = 2 THEN $11::bigint ELSE NULL END)
 				ON CONFLICT (id) DO UPDATE
-				  SET workspace_id=$3, name=$4, icon=$5, position=$6, seq=$7, deleted_at=$8, archived_at=$9, is_deleted=$10, updated_at=$11
+				  SET workspace_id=$3, name=$4, icon=$5, position=$6, seq=$7, deleted_at=$8, archived_at=$9, is_deleted=$10, updated_at=$11,
+				      purged_at=CASE WHEN $10 = 2 THEN COALESCE(collections.purged_at, $11::bigint) ELSE NULL END
 				WHERE collections.user_id = $2 AND collections.updated_at < $11`,
 				col.ID, userID, col.WorkspaceID, col.Name, col.Icon, col.Position, seq, col.DeletedAt, col.ArchivedAt, col.IsDeleted, now)
 		}
@@ -782,7 +783,7 @@ func (h *SyncHandler) Push(c *gin.Context) {
 		if len(cascadeIDs) > 0 {
 			cb := &pgx.Batch{}
 			for _, colID := range cascadeIDs {
-				cb.Queue(`UPDATE bookmarks SET is_trashed = 2, deleted_at = $1, seq = $2, updated_at = $1
+				cb.Queue(`UPDATE bookmarks SET is_trashed = 2, deleted_at = $1, purged_at = COALESCE(purged_at, $1), seq = $2, updated_at = $1
 					 WHERE user_id = $3 AND collection_id = $4 AND is_trashed < 2`,
 					now, seq, userID, colID)
 			}
@@ -856,13 +857,15 @@ func (h *SyncHandler) Push(c *gin.Context) {
 			batch.Queue(`
 				INSERT INTO bookmarks (id, user_id, collection_id, title, url, favicon_url, description,
 				                       is_favorite, is_archived, is_trashed, position, seq, deleted_at, created_at, updated_at, tag_ids,
-				                       notes, edited_at, image_url)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,COALESCE($16::text, ''),COALESCE($17::bigint, $14),COALESCE($18::text, ''))
+				                       notes, edited_at, image_url, purged_at)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,COALESCE($16::text, ''),COALESCE($17::bigint, $14),COALESCE($18::text, ''),
+				        CASE WHEN $10 = 2 THEN $14::bigint ELSE NULL END)
 				ON CONFLICT (id) DO UPDATE
 				  SET collection_id=$3, title=$4, url=$5, favicon_url=$6, description=$7,
 				      is_favorite=$8, is_archived=$9, is_trashed=$10, position=$11, seq=$12, deleted_at=$13, updated_at=$14, tag_ids=$15,
 				      notes=COALESCE($16::text, bookmarks.notes), edited_at=COALESCE($17::bigint, $14),
-				      image_url=COALESCE($18::text, bookmarks.image_url)
+				      image_url=COALESCE($18::text, bookmarks.image_url),
+				      purged_at=CASE WHEN $10 = 2 THEN COALESCE(bookmarks.purged_at, $14::bigint) ELSE NULL END
 				WHERE bookmarks.user_id = $2 AND bookmarks.updated_at < $14
 				RETURNING notes`,
 				bm.ID, userID, bm.CollectionID, bm.Title, bm.URL, bm.FaviconURL, bm.Description,
@@ -994,10 +997,11 @@ func (h *SyncHandler) Push(c *gin.Context) {
 		batch := &pgx.Batch{}
 		for _, g := range groupUpserts {
 			batch.Queue(`
-				INSERT INTO groups (id, user_id, name, color, is_compact, seq, deleted_at, is_deleted, created_at, updated_at, workspace_id)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10)
+				INSERT INTO groups (id, user_id, name, color, is_compact, seq, deleted_at, is_deleted, created_at, updated_at, workspace_id, purged_at)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,CASE WHEN $8 = 2 THEN $9::bigint ELSE NULL END)
 				ON CONFLICT (id) DO UPDATE
-				  SET name=$3, color=$4, is_compact=$5, seq=$6, deleted_at=$7, is_deleted=$8, updated_at=$9, workspace_id=$10
+				  SET name=$3, color=$4, is_compact=$5, seq=$6, deleted_at=$7, is_deleted=$8, updated_at=$9, workspace_id=$10,
+				      purged_at=CASE WHEN $8 = 2 THEN COALESCE(groups.purged_at, $9::bigint) ELSE NULL END
 				WHERE groups.user_id = $2 AND groups.updated_at < $9`,
 				g.ID, userID, g.Name, g.Color, g.IsCompact, seq, g.DeletedAt, g.IsDeleted, now, g.WorkspaceID)
 		}

@@ -80,7 +80,7 @@ func (h *CleanupHandler) runOnce(ctx context.Context) {
 	graceMs := int64(h.trashGraceDays) * 24 * 60 * 60 * 1000
 	tombstoneMs := int64(tombstoneWindowDays) * 24 * 60 * 60 * 1000
 
-	h.phase1(ctx, nowMs, graceMs)
+	h.phase1(ctx, nowMs)
 	if err := h.expireWorkspaces(ctx, now); err != nil {
 		log.Printf("cleanup workspace retention: %v", err)
 	}
@@ -173,18 +173,31 @@ func (h *CleanupHandler) expireWorkspaces(ctx context.Context, now time.Time) er
 	return errors.Join(failures...)
 }
 
-// phase1 promotes state=1 items past the grace period to state=2.
+// phase1 promotes state=1 items past each user's plan grace period to state=2,
+// stamping purged_at so phase2 retains the full tombstone window.
 // Each affected user gets a seq bump so the tombstones appear in delta pulls.
-func (h *CleanupHandler) phase1(ctx context.Context, nowMs, graceMs int64) {
-	threshold := nowMs - graceMs
+func (h *CleanupHandler) phase1(ctx context.Context, nowMs int64) {
+	if h.billing == nil {
+		log.Printf("cleanup phase1: billing provider is unavailable")
+		return
+	}
 
 	rows, err := h.db.Query(ctx,
-		`SELECT DISTINCT user_id FROM bookmarks   WHERE is_trashed = 1 AND deleted_at < $1
+		`SELECT DISTINCT b.user_id
+		 FROM bookmarks b
+		 LEFT JOIN collections c ON c.id = b.collection_id
+		 LEFT JOIN workspaces w ON w.id = c.workspace_id
+		 WHERE b.is_trashed = 1 AND (w.id IS NULL OR w.is_deleted = 0)
 		 UNION
-		 SELECT DISTINCT user_id FROM collections WHERE is_deleted = 1  AND deleted_at < $1
+		 SELECT DISTINCT c.user_id
+		 FROM collections c
+		 LEFT JOIN workspaces w ON w.id = c.workspace_id
+		 WHERE c.is_deleted = 1 AND (w.id IS NULL OR w.is_deleted = 0)
 		 UNION
-		 SELECT DISTINCT user_id FROM groups      WHERE is_deleted = 1  AND deleted_at < $1`,
-		threshold)
+		 SELECT DISTINCT g.user_id
+		 FROM groups g
+		 LEFT JOIN workspaces w ON w.id = g.workspace_id
+		 WHERE g.is_deleted = 1 AND (w.id IS NULL OR w.is_deleted = 0)`)
 	if err != nil {
 		log.Printf("cleanup phase1 users query: %v", err)
 		return
@@ -205,12 +218,26 @@ func (h *CleanupHandler) phase1(ctx context.Context, nowMs, graceMs int64) {
 		return
 	}
 
+	const dayMs = int64(24 * time.Hour / time.Millisecond)
 	for _, uid := range userIDs {
-		h.phase1ForUser(ctx, uid, threshold)
+		limits, err := h.billing.GetLimits(ctx, uid)
+		if err != nil {
+			log.Printf("cleanup phase1 limits for %s: %v", uid, err)
+			continue
+		}
+		if limits == nil {
+			log.Printf("cleanup phase1 limits for %s: empty limits", uid)
+			continue
+		}
+		if limits.TrashGraceDays < 0 {
+			continue
+		}
+		threshold := nowMs - int64(limits.TrashGraceDays)*dayMs
+		h.phase1ForUser(ctx, uid, threshold, nowMs)
 	}
 }
 
-func (h *CleanupHandler) phase1ForUser(ctx context.Context, userID string, threshold int64) {
+func (h *CleanupHandler) phase1ForUser(ctx context.Context, userID string, threshold, nowMs int64) {
 	tx, err := h.db.Begin(ctx)
 	if err != nil {
 		log.Printf("cleanup phase1 begin tx for %s: %v", userID, err)
@@ -224,25 +251,56 @@ func (h *CleanupHandler) phase1ForUser(ctx context.Context, userID string, thres
 		return
 	}
 
-	if _, err := tx.Exec(ctx,
-		`UPDATE bookmarks SET is_trashed = 2, seq = $1
-		 WHERE user_id = $2 AND is_trashed = 1 AND deleted_at < $3`,
-		newSeq, userID, threshold); err != nil {
+	bmTag, err := tx.Exec(ctx,
+		`UPDATE bookmarks b
+		 SET is_trashed = 2, purged_at = COALESCE(b.purged_at, $4), seq = $1
+		 WHERE b.user_id = $2
+		   AND b.is_trashed = 1
+		   AND b.deleted_at < $3
+		   AND NOT EXISTS (
+		       SELECT 1
+		       FROM collections c
+		       JOIN workspaces w ON w.id = c.workspace_id
+		       WHERE c.id = b.collection_id AND w.is_deleted > 0
+		   )`,
+		newSeq, userID, threshold, nowMs)
+	if err != nil {
 		log.Printf("cleanup phase1 bookmarks for %s: %v", userID, err)
 		return
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE collections SET is_deleted = 2, seq = $1
-		 WHERE user_id = $2 AND is_deleted = 1 AND deleted_at < $3`,
-		newSeq, userID, threshold); err != nil {
+	colTag, err := tx.Exec(ctx,
+		`UPDATE collections c
+		 SET is_deleted = 2, purged_at = COALESCE(c.purged_at, $4), seq = $1
+		 WHERE c.user_id = $2
+		   AND c.is_deleted = 1
+		   AND c.deleted_at < $3
+		   AND NOT EXISTS (
+		       SELECT 1
+		       FROM workspaces w
+		       WHERE w.id = c.workspace_id AND w.is_deleted > 0
+		   )`,
+		newSeq, userID, threshold, nowMs)
+	if err != nil {
 		log.Printf("cleanup phase1 collections for %s: %v", userID, err)
 		return
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE groups SET is_deleted = 2, seq = $1
-		 WHERE user_id = $2 AND is_deleted = 1 AND deleted_at < $3`,
-		newSeq, userID, threshold); err != nil {
+	grpTag, err := tx.Exec(ctx,
+		`UPDATE groups g
+		 SET is_deleted = 2, purged_at = COALESCE(g.purged_at, $4), seq = $1
+		 WHERE g.user_id = $2
+		   AND g.is_deleted = 1
+		   AND g.deleted_at < $3
+		   AND NOT EXISTS (
+		       SELECT 1
+		       FROM workspaces w
+		       WHERE w.id = g.workspace_id AND w.is_deleted > 0
+		   )`,
+		newSeq, userID, threshold, nowMs)
+	if err != nil {
 		log.Printf("cleanup phase1 groups for %s: %v", userID, err)
+		return
+	}
+	if bmTag.RowsAffected()+colTag.RowsAffected()+grpTag.RowsAffected() == 0 {
 		return
 	}
 
@@ -257,24 +315,27 @@ func (h *CleanupHandler) phase1ForUser(ctx context.Context, userID string, thres
 // Workspaces are deliberately excluded: state=2 roots are permanent,
 // scrubbed tombstones whose descendants were removed by the lifecycle service.
 func (h *CleanupHandler) phase2(ctx context.Context, nowMs, graceMs, tombstoneMs int64) {
-	cutoff := nowMs - graceMs - tombstoneMs
+	cutoff := nowMs - tombstoneMs
 
 	if _, err := h.db.Exec(ctx,
-		`DELETE FROM bookmarks WHERE is_trashed = 2 AND deleted_at < $1`, cutoff); err != nil {
+		`DELETE FROM bookmarks WHERE is_trashed = 2 AND COALESCE(purged_at, deleted_at + $2) < $1`,
+		cutoff, graceMs); err != nil {
 		log.Printf("cleanup phase2 bookmarks: %v", err)
 		return
 	}
 	if _, err := h.db.Exec(ctx,
-		`DELETE FROM collections WHERE is_deleted = 2 AND deleted_at < $1`, cutoff); err != nil {
+		`DELETE FROM collections WHERE is_deleted = 2 AND COALESCE(purged_at, deleted_at + $2) < $1`,
+		cutoff, graceMs); err != nil {
 		log.Printf("cleanup phase2 collections: %v", err)
 		return
 	}
 	if _, err := h.db.Exec(ctx,
-		`DELETE FROM groups WHERE is_deleted = 2 AND deleted_at < $1`, cutoff); err != nil {
+		`DELETE FROM groups WHERE is_deleted = 2 AND COALESCE(purged_at, deleted_at + $2) < $1`,
+		cutoff, graceMs); err != nil {
 		log.Printf("cleanup phase2 groups: %v", err)
 	}
 	if _, err := h.db.Exec(ctx,
-		`DELETE FROM tags WHERE deleted_at IS NOT NULL AND deleted_at < $1`, nowMs-tombstoneMs); err != nil {
+		`DELETE FROM tags WHERE deleted_at IS NOT NULL AND deleted_at < $1`, cutoff); err != nil {
 		log.Printf("cleanup phase2 tags: %v", err)
 	}
 }

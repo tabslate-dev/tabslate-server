@@ -10,6 +10,7 @@ import (
 	"github.com/tabslate-dev/tabslate-server/billing/local"
 	"github.com/tabslate-dev/tabslate-server/db"
 	"github.com/tabslate-dev/tabslate-server/internal/mailer"
+	"github.com/tabslate-dev/tabslate-server/internal/model"
 	"github.com/tabslate-dev/tabslate-server/internal/pubsub"
 )
 
@@ -297,6 +298,192 @@ func TestCleanupRunOnceRetriesExternalDeletionBeforeRemovingUser(t *testing.T) {
 	}
 }
 
+func TestCleanup_Phase1RespectsPerUserTrashGraceDays(t *testing.T) {
+	testDB := openCleanupTestDB(t)
+	now := time.Now()
+	tenDaysAgoMs := now.Add(-10 * 24 * time.Hour).UnixMilli()
+	yearAgoMs := now.Add(-365 * 24 * time.Hour).UnixMilli()
+
+	userA := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email: "phase1-user-a@example.com", password: "Password123",
+	})
+	userB := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email: "phase1-user-b@example.com", password: "Password123",
+	})
+	userC := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email: "phase1-user-c@example.com", password: "Password123",
+	})
+
+	seedCleanupTrashItems(t, testDB, userA, "a", 1, tenDaysAgoMs, nil)
+	seedCleanupTrashItems(t, testDB, userB, "b", 1, tenDaysAgoMs, nil)
+	seedCleanupTrashItems(t, testDB, userC, "c", 1, yearAgoMs, nil)
+
+	h := NewCleanupHandler(testDB, 7, mailer.New(mailer.Config{}), cleanupLimitsProvider{
+		limitsByUserID: map[string]*billing.Limits{
+			userA: {TrashGraceDays: 7},
+			userB: {TrashGraceDays: 30},
+			userC: {TrashGraceDays: -1},
+		},
+	}, nil)
+	h.runOnce(t.Context())
+
+	for _, table := range []string{"bookmarks", "collections", "groups"} {
+		stateA, purgedA := readCleanupItemState(t, testDB, table, "a-"+table)
+		if stateA != 2 || purgedA == nil {
+			t.Fatalf("user A %s: state=%d purged_at=%v, want state=2 and purged_at!=nil", table, stateA, purgedA)
+		}
+
+		stateB, purgedB := readCleanupItemState(t, testDB, table, "b-"+table)
+		if stateB != 1 || purgedB != nil {
+			t.Fatalf("user B %s: state=%d purged_at=%v, want state=1 and purged_at=nil", table, stateB, purgedB)
+		}
+
+		stateC, purgedC := readCleanupItemState(t, testDB, table, "c-"+table)
+		if stateC != 1 || purgedC != nil {
+			t.Fatalf("user C %s: state=%d purged_at=%v, want state=1 and purged_at=nil", table, stateC, purgedC)
+		}
+	}
+}
+
+func TestCleanup_ThirtyDayGraceRetainsSevenDayTombstoneWindow(t *testing.T) {
+	testDB := openCleanupTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email: "pro-retention@example.com", password: "Password123",
+	})
+
+	thirtyOneDaysAgoMs := time.Now().Add(-31 * 24 * time.Hour).UnixMilli()
+	seedCleanupTrashItems(t, testDB, userID, "pro", 1, thirtyOneDaysAgoMs, nil)
+
+	h := NewCleanupHandler(testDB, 7, mailer.New(mailer.Config{}), cleanupLimitsProvider{
+		limitsByUserID: map[string]*billing.Limits{
+			userID: {TrashGraceDays: 30},
+		},
+	}, nil)
+
+	beforeMs := time.Now().UnixMilli()
+	h.runOnce(t.Context())
+	afterMs := time.Now().UnixMilli()
+
+	for _, table := range []string{"bookmarks", "collections", "groups"} {
+		state, purgedAt := readCleanupItemState(t, testDB, table, "pro-"+table)
+		if state != 2 {
+			t.Fatalf("after first runOnce %s state=%d, want 2", table, state)
+		}
+		if purgedAt == nil || *purgedAt < beforeMs || *purgedAt > afterMs {
+			t.Fatalf("after first runOnce %s purged_at=%v, want within [%d, %d]", table, purgedAt, beforeMs, afterMs)
+		}
+	}
+
+	eightDaysAgoMs := time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
+	for _, table := range []string{"bookmarks", "collections", "groups"} {
+		if _, err := testDB.Exec(t.Context(), `UPDATE `+table+` SET purged_at = $1 WHERE id = $2`, eightDaysAgoMs, "pro-"+table); err != nil {
+			t.Fatalf("backdate purged_at on %s: %v", table, err)
+		}
+	}
+
+	h.runOnce(t.Context())
+
+	for _, table := range []string{"bookmarks", "collections", "groups"} {
+		var count int
+		if err := testDB.QueryRow(t.Context(), `SELECT COUNT(*) FROM `+table+` WHERE id = $1`, "pro-"+table).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("after second runOnce %s count=%d, want 0 (hard-deleted)", table, count)
+		}
+	}
+}
+
+func TestCleanup_ReplayState2DoesNotExtendPurgedAt(t *testing.T) {
+	testDB := openCleanupTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email: "replay-state2@example.com", password: "Password123",
+	})
+
+	nowMs := time.Now().UnixMilli()
+	oldMs := nowMs - 20*24*60*60*1000
+	originalPurgedMs := nowMs - 5*24*60*60*1000
+
+	wsID := "replay-ws"
+	activeColID := "replay-active-col"
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO workspaces (id, user_id, name, is_deleted, deletion_model, created_at, updated_at)
+		VALUES ($1, $2, 'Replay Workspace', 0, 1, $3, $3)`,
+		wsID, userID, oldMs); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO collections (id, user_id, workspace_id, name, is_deleted, created_at, updated_at)
+		VALUES ($1, $2, $3, 'Active Collection', 0, $4, $4)`,
+		activeColID, userID, wsID, oldMs); err != nil {
+		t.Fatalf("seed active collection: %v", err)
+	}
+
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO bookmarks (id, user_id, collection_id, title, url, is_trashed, deleted_at, purged_at, created_at, updated_at)
+		VALUES ('replay-bookmarks', $1, $2, 'Old Bookmark', 'https://example.com', 2, $3, $4, $3, $3)`,
+		userID, activeColID, oldMs, originalPurgedMs); err != nil {
+		t.Fatalf("seed bookmark: %v", err)
+	}
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO collections (id, user_id, workspace_id, name, is_deleted, deleted_at, purged_at, created_at, updated_at)
+		VALUES ('replay-collections', $1, $2, 'Old Collection', 2, $3, $4, $3, $3)`,
+		userID, wsID, oldMs, originalPurgedMs); err != nil {
+		t.Fatalf("seed collection: %v", err)
+	}
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO groups (id, user_id, workspace_id, name, color, is_deleted, deleted_at, purged_at, created_at, updated_at)
+		VALUES ('replay-groups', $1, $2, 'Old Group', 'blue', 2, $3, $4, $3, $3)`,
+		userID, wsID, oldMs, originalPurgedMs); err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+
+	newerMs := nowMs + 1000
+	recorder := pushSync(t, testDB, userID, syncTestLimits(), model.SyncPushEntities{
+		Collections: []model.Collection{{
+			ID:          "replay-collections",
+			WorkspaceID: &wsID,
+			Name:        "Old Collection",
+			IsDeleted:   2,
+			DeletedAt:   &oldMs,
+			UpdatedAt:   newerMs,
+		}},
+		Bookmarks: []model.Bookmark{{
+			ID:           "replay-bookmarks",
+			CollectionID: &activeColID,
+			Title:        "Old Bookmark",
+			URL:          "https://example.com",
+			IsTrashed:    2,
+			DeletedAt:    &oldMs,
+			UpdatedAt:    newerMs,
+		}},
+		Groups: []model.Group{{
+			ID:          "replay-groups",
+			WorkspaceID: &wsID,
+			Name:        "Old Group",
+			Color:       "blue",
+			IsDeleted:   2,
+			DeletedAt:   &oldMs,
+			UpdatedAt:   newerMs,
+		}},
+	})
+	assertSyncStatusOK(t, recorder)
+	resp := decodeSyncPushResponse(t, recorder)
+	if len(resp.Rejected) != 0 {
+		t.Fatalf("unexpected sync push rejections: %#v", resp.Rejected)
+	}
+
+	for _, table := range []string{"bookmarks", "collections", "groups"} {
+		state, purgedAt := readCleanupItemState(t, testDB, table, "replay-"+table)
+		if state != 2 {
+			t.Fatalf("%s state=%d, want 2", table, state)
+		}
+		if purgedAt == nil || *purgedAt != originalPurgedMs {
+			t.Fatalf("%s purged_at=%v, want %d (must not extend)", table, purgedAt, originalPurgedMs)
+		}
+	}
+}
+
 func openCleanupTestDB(t *testing.T) *db.DB {
 	t.Helper()
 
@@ -392,4 +579,42 @@ func assertUserDeleted(t *testing.T, testDB *db.DB, userID string, wantDeleted b
 	if !wantDeleted && count != 1 {
 		t.Fatalf("expected user %s to remain, count=%d", userID, count)
 	}
+}
+
+func seedCleanupTrashItems(t *testing.T, testDB *db.DB, userID, prefix string, state int, deletedAtMs int64, purgedAtMs *int64) {
+	t.Helper()
+
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO bookmarks (id, user_id, title, url, is_trashed, deleted_at, purged_at, created_at, updated_at)
+		VALUES ($1, $2, 'Trash Bookmark', 'https://example.com', $3, $4, $5, $4, $4)`,
+		prefix+"-bookmarks", userID, state, deletedAtMs, purgedAtMs); err != nil {
+		t.Fatalf("seed bookmark %s: %v", prefix, err)
+	}
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO collections (id, user_id, name, is_deleted, deleted_at, purged_at, created_at, updated_at)
+		VALUES ($1, $2, 'Trash Collection', $3, $4, $5, $4, $4)`,
+		prefix+"-collections", userID, state, deletedAtMs, purgedAtMs); err != nil {
+		t.Fatalf("seed collection %s: %v", prefix, err)
+	}
+	if _, err := testDB.Exec(t.Context(), `
+		INSERT INTO groups (id, user_id, name, color, is_deleted, deleted_at, purged_at, created_at, updated_at)
+		VALUES ($1, $2, 'Trash Group', 'blue', $3, $4, $5, $4, $4)`,
+		prefix+"-groups", userID, state, deletedAtMs, purgedAtMs); err != nil {
+		t.Fatalf("seed group %s: %v", prefix, err)
+	}
+}
+
+func readCleanupItemState(t *testing.T, testDB *db.DB, table, id string) (int, *int64) {
+	t.Helper()
+
+	stateCol := "is_deleted"
+	if table == "bookmarks" {
+		stateCol = "is_trashed"
+	}
+	var state int
+	var purgedAt *int64
+	if err := testDB.QueryRow(t.Context(), `SELECT `+stateCol+`, purged_at FROM `+table+` WHERE id = $1`, id).Scan(&state, &purgedAt); err != nil {
+		t.Fatalf("read %s %s: %v", table, id, err)
+	}
+	return state, purgedAt
 }

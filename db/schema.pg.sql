@@ -32,14 +32,34 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 );
 
 CREATE TABLE IF NOT EXISTS subscriptions (
-    id         TEXT PRIMARY KEY,
-    user_id    TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-    plan       TEXT NOT NULL DEFAULT 'free',
-    status     TEXT NOT NULL DEFAULT 'active',
-    expires_at BIGINT,
-    created_at BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
-    updated_at BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
+    id                       TEXT PRIMARY KEY,
+    user_id                  TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    plan                     TEXT NOT NULL DEFAULT 'free',
+    status                   TEXT NOT NULL DEFAULT 'active',
+    expires_at               BIGINT,
+    billing_interval         TEXT,
+    current_period_end       BIGINT,
+    cancel_at_period_end     BOOLEAN NOT NULL DEFAULT false,
+    pending_plan             TEXT,
+    pending_interval         TEXT,
+    pending_effective_at     BIGINT,
+    provider_customer_id     TEXT,
+    provider_subscription_id TEXT,
+    provider_synced_at       BIGINT,
+    created_at               BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
+    updated_at               BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
 );
+
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS billing_interval         TEXT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS current_period_end       BIGINT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancel_at_period_end     BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS pending_plan             TEXT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS pending_interval         TEXT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS pending_effective_at     BIGINT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_customer_id     TEXT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_subscription_id TEXT;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_synced_at       BIGINT;
+CREATE INDEX IF NOT EXISTS idx_subscriptions_provider_customer_id ON subscriptions(provider_customer_id) WHERE provider_customer_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS user_sync_seq (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -68,6 +88,7 @@ CREATE TABLE IF NOT EXISTS collections (
     position     INTEGER NOT NULL DEFAULT 0,
     seq          BIGINT NOT NULL DEFAULT 0,
     deleted_at   BIGINT,
+    purged_at    BIGINT,
     archived_at  BIGINT,
     is_deleted   INT NOT NULL DEFAULT 0,
     created_at   BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
@@ -89,6 +110,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     position      INTEGER NOT NULL DEFAULT 0,
     seq           BIGINT NOT NULL DEFAULT 0,
     deleted_at    BIGINT,
+    purged_at     BIGINT,
     created_at    BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
     updated_at    BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
 );
@@ -119,6 +141,7 @@ CREATE TABLE IF NOT EXISTS groups (
     is_compact   BOOLEAN NOT NULL DEFAULT FALSE,
     seq          BIGINT NOT NULL DEFAULT 0,
     deleted_at   BIGINT,
+    purged_at    BIGINT,
     is_deleted   INT NOT NULL DEFAULT 0,
     created_at   BIGINT NOT NULL,
     updated_at   BIGINT NOT NULL
@@ -304,3 +327,9 @@ ALTER TABLE bookmarks ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '
 
 -- Nullable for old records; no FK so sync tombstones can retain historical edges.
 ALTER TABLE tags ADD COLUMN IF NOT EXISTS parent_id TEXT;
+
+-- Server-stamped tombstone purge time so phase2 preserves the 7-day delta-sync
+-- window regardless of per-plan trash_grace_days.
+ALTER TABLE collections ADD COLUMN IF NOT EXISTS purged_at BIGINT;
+ALTER TABLE bookmarks   ADD COLUMN IF NOT EXISTS purged_at BIGINT;
+ALTER TABLE groups      ADD COLUMN IF NOT EXISTS purged_at BIGINT;
