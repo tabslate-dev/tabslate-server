@@ -51,3 +51,10 @@ func TestGetLimits_nilDB_returnsUnlimited(t *testing.T) {
 		t.Errorf("MaxWorkspaces = %d, want -1 (unlimited)", limits.MaxWorkspaces)
 	}
 }
+
+func TestProvider_doesNotImplementManager(t *testing.T) {
+	p := New(nil)
+	if _, ok := any(p).(billing.Manager); ok {
+		t.Fatal("local.Provider must not implement billing.Manager")
+	}
+}

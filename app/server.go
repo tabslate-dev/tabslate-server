@@ -148,10 +148,10 @@ func (s *Server) HealthCheck(ctx context.Context) map[string]error {
 }
 
 // SyncSubscription updates the local subscriptions table to match the billing
-// platform's state. Called by the Cloud edition when a Lago webhook confirms
+// platform's state. Called by the Cloud edition when a billing webhook confirms
 // a plan change, so that billing-backed quota checks stay accurate.
 //
-// For active plans supply the Lago plan code (e.g. "pro") and status "active".
+// For active plans supply the plan code (e.g. "pro") and status "active".
 // For terminated/cancelled subscriptions, supply planCode "free" and status "active"
 // to fall the user back to the free tier automatically.
 func (s *Server) SyncSubscription(ctx context.Context, userID, planCode, status string) error {
@@ -163,7 +163,15 @@ func (s *Server) SyncSubscription(ctx context.Context, userID, planCode, status 
 	if err != nil {
 		return fmt.Errorf("sync subscription: %w", err)
 	}
+	if err := s.InvalidateBillingCache(ctx, userID); err != nil {
+		return fmt.Errorf("invalidate billing cache: %w", err)
+	}
 	return nil
+}
+
+// InvalidateBillingCache removes cached billing limits for the given user.
+func (s *Server) InvalidateBillingCache(ctx context.Context, userID string) error {
+	return s.infra.Cache.Del(ctx, "tabslate:billing:limits:"+userID)
 }
 
 // Run starts the HTTP server and blocks until the process context is cancelled.
@@ -326,9 +334,20 @@ func (s *Server) setupRoutes() {
 				bill.GET("/plan", billH.GetPlan)
 				bill.GET("/subscription", billH.GetSubscription)
 				bill.GET("/limits", billH.GetLimits)
-				bill.POST("/checkout", billH.CreateCheckout)
 				bill.GET("/invoices", billH.ListInvoices)
-				bill.DELETE("/subscription", billH.CancelSubscription)
+
+				billingMgr := bill.Group("/billing")
+				{
+					billingMgr.GET("/catalog", billH.Catalog)
+					billingMgr.POST("/checkout", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.CreateCheckout)
+					billingMgr.POST("/change/preview", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.PreviewChange)
+					billingMgr.POST("/change", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.ChangePlan)
+					billingMgr.DELETE("/change", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.CancelPendingChange)
+					billingMgr.POST("/cancel", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.Cancel)
+					billingMgr.POST("/resume", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.Resume)
+					billingMgr.POST("/payment-method", middleware.RateLimitByUser(s.infra.Limiter, 10, time.Minute), billH.CreatePaymentMethodSession)
+					billingMgr.POST("/sync", middleware.RateLimitByUser(s.infra.Limiter, 6, time.Minute), billH.Sync)
+				}
 			}
 		}
 	}

@@ -11,6 +11,7 @@ type Plan string
 const (
 	PlanFree       Plan = "free"
 	PlanPro        Plan = "pro"
+	PlanPremium    Plan = "premium"
 	PlanEnterprise Plan = "enterprise"
 )
 

@@ -69,24 +69,6 @@ func (p *Provider) GetSubscription(_ context.Context, _ string) (*billing.Subscr
 	return &billing.Subscription{Plan: billing.PlanPro, Status: "active"}, nil
 }
 
-// ChangePlan is not supported in the OSS edition.
-func (p *Provider) ChangePlan(_ context.Context, _, _ string) error {
-	return fmt.Errorf(
-		"online plan change is not available in the OSS edition; " +
-			"visit https://tabslate.com/pricing to purchase a license",
-	)
-}
-
-// CancelSubscription is not supported in the OSS edition.
-func (p *Provider) CancelSubscription(_ context.Context, _ string) error {
-	return fmt.Errorf("subscription management is not available in the OSS edition")
-}
-
-// ListInvoices returns an empty slice for the OSS edition.
-func (p *Provider) ListInvoices(_ context.Context, _ string, _, _ int) ([]billing.Invoice, error) {
-	return nil, nil
-}
-
 func unlimitedLimits() *billing.Limits {
 	return &billing.Limits{
 		MaxWorkspaces:  -1,

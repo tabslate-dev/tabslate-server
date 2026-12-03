@@ -39,14 +39,6 @@ func (provider fixedLimitsProvider) GetSubscription(context.Context, string) (*b
 	return &billing.Subscription{Plan: billing.PlanFree, Status: "active"}, nil
 }
 
-func (provider fixedLimitsProvider) ChangePlan(context.Context, string, string) error { return nil }
-
-func (provider fixedLimitsProvider) CancelSubscription(context.Context, string) error { return nil }
-
-func (provider fixedLimitsProvider) ListInvoices(context.Context, string, int, int) ([]billing.Invoice, error) {
-	return []billing.Invoice{}, nil
-}
-
 func syncTestLimits() billing.Limits {
 	return billing.Limits{
 		MaxWorkspaces:  -1,

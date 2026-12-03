@@ -7,38 +7,39 @@ import (
 
 // Provider is the billing abstraction shared by all server editions.
 //
-// OSS edition uses local.Provider (License-based, no external calls).
-// Cloud edition uses lago.Provider (Lago API + Stripe/Adyen checkout).
+// OSS edition uses local.Provider (no external calls).
+// Cloud edition implements both Provider and Manager.
 type Provider interface {
 	// OnUserCreated is called immediately after a new user account is persisted.
 	// OSS: no-op.
-	// Cloud: creates a Lago customer and enrolls them in the free plan.
+	// Cloud: creates a billing customer if needed.
 	OnUserCreated(ctx context.Context, user UserInfo) error
 
 	// GetLimits returns the resource caps for the given user.
-	// OSS: derived from License JWT; falls back to free-tier defaults.
-	// Cloud: queries Lago Entitlements (with local cache).
+	// OSS: derived from subscription_capacity; falls back to unlimited defaults.
+	// Cloud: resolved from the user's active subscription plan.
 	GetLimits(ctx context.Context, userID string) (*Limits, error)
 
 	// GetSubscription returns the user's current subscription.
-	// OSS: derived from License JWT.
-	// Cloud: queries Lago.
+	// OSS: always returns PlanPro.
+	// Cloud: reads the user's subscription state.
 	GetSubscription(ctx context.Context, userID string) (*Subscription, error)
+}
 
-	// ChangePlan immediately switches the user to a different plan.
-	// OSS: returns an error directing the user to purchase a license.
-	// Cloud: calls the billing API to execute an immediate plan change.
-	ChangePlan(ctx context.Context, userID string, planCode string) error
-
-	// CancelSubscription cancels the user's active subscription.
-	// OSS: returns an error (not supported).
-	// Cloud: calls Lago API.
-	CancelSubscription(ctx context.Context, userID string) error
-
-	// ListInvoices returns paginated invoices for the user.
-	// OSS: returns an empty slice.
-	// Cloud: queries Lago.
+// Manager is an optional interface implemented by billing providers that
+// support self-serve subscription management (Cloud only).
+// OSS local.Provider does not implement this interface.
+type Manager interface {
+	Catalog(ctx context.Context) ([]CatalogEntry, error)
+	CreateCheckout(ctx context.Context, user UserInfo, plan Plan, interval string) (string, error)
+	PreviewChange(ctx context.Context, userID string, plan Plan, interval string) (*ChangePreview, error)
+	ChangePlan(ctx context.Context, userID string, plan Plan, interval string) (*ChangeResult, error)
+	CancelPendingChange(ctx context.Context, userID string) error
+	Cancel(ctx context.Context, userID string) error
+	Resume(ctx context.Context, userID string) error
+	CreatePaymentMethodSession(ctx context.Context, userID string) (string, error)
 	ListInvoices(ctx context.Context, userID string, page, perPage int) ([]Invoice, error)
+	Sync(ctx context.Context, userID string) error
 }
 
 // WebhookHandler is implemented by providers that process inbound webhook
