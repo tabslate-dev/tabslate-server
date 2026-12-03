@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tabslate-dev/tabslate-server/billing"
 	"github.com/tabslate-dev/tabslate-server/billing/local"
 	"github.com/tabslate-dev/tabslate-server/db"
 	iauth "github.com/tabslate-dev/tabslate-server/internal/auth"
@@ -322,6 +324,188 @@ func TestDeleteAccount_SchedulesDeletionForValidPassword(t *testing.T) {
 	}
 }
 
+func TestDeleteAccount_CancelsActiveSubscriptionAtPeriodEnd(t *testing.T) {
+	testDB := openAuthTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email:    "paid-delete@example.com",
+		password: "Password123",
+		name:     "Paid User",
+	})
+
+	var cancelSawTokenCount int
+	var cancelSawValidAfter int64
+	var cancelSawDeletionAt *int64
+	mgr := &spyCancelBillingManager{
+		mockBillingManager: &mockBillingManager{},
+		onCancel: func(ctx context.Context, uid string) error {
+			if err := testDB.QueryRow(ctx, `SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $1`, uid).Scan(&cancelSawTokenCount); err != nil {
+				return err
+			}
+			if err := testDB.QueryRow(ctx, `SELECT token_valid_after, deletion_requested_at FROM users WHERE id = $1`, uid).Scan(&cancelSawValidAfter, &cancelSawDeletionAt); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+	h := newAuthTestHandlerWithBilling(testDB, mgr)
+	if _, err := h.issueTokens(&model.User{ID: userID}); err != nil {
+		t.Fatalf("issue tokens: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set(middleware.UserIDKey, userID)
+	c.Request = httptest.NewRequest(http.MethodPost, "/auth/delete-account", strings.NewReader(`{"password":"Password123"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	h.DeleteAccount(c)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	if mgr.cancelCalls != 1 {
+		t.Fatalf("Cancel call count = %d, want 1", mgr.cancelCalls)
+	}
+	if mgr.lastCancelUserID != userID {
+		t.Fatalf("Cancel userID = %q, want %q", mgr.lastCancelUserID, userID)
+	}
+	if cancelSawTokenCount != 1 || cancelSawValidAfter != 0 || cancelSawDeletionAt != nil {
+		t.Fatalf("Cancel was not invoked before revoking tokens/scheduling deletion: tokens=%d validAfter=%d deletionAt=%v", cancelSawTokenCount, cancelSawValidAfter, cancelSawDeletionAt)
+	}
+
+	var resp struct {
+		ScheduledAt int64 `json:"scheduled_at"`
+		ExecutesAt  int64 `json:"executes_at"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.ScheduledAt == 0 || resp.ExecutesAt <= resp.ScheduledAt {
+		t.Fatalf("unexpected schedule response: %+v", resp)
+	}
+
+	var scheduledAt *int64
+	var validAfter int64
+	if err := testDB.QueryRow(t.Context(), `SELECT deletion_requested_at, token_valid_after FROM users WHERE id = $1`, userID).Scan(&scheduledAt, &validAfter); err != nil {
+		t.Fatalf("read user state: %v", err)
+	}
+	if scheduledAt == nil || *scheduledAt != resp.ScheduledAt {
+		t.Fatalf("deletion_requested_at = %v, want %d", scheduledAt, resp.ScheduledAt)
+	}
+	if validAfter == 0 {
+		t.Fatal("expected token_valid_after to be advanced")
+	}
+
+	var refreshTokenCount int
+	if err := testDB.QueryRow(t.Context(), `SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $1`, userID).Scan(&refreshTokenCount); err != nil {
+		t.Fatalf("count refresh tokens: %v", err)
+	}
+	if refreshTokenCount != 0 {
+		t.Fatalf("refresh token count = %d, want 0", refreshTokenCount)
+	}
+}
+
+func TestDeleteAccount_IgnoresErrNoActiveSubscription(t *testing.T) {
+	testDB := openAuthTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email:    "free-delete@example.com",
+		password: "Password123",
+		name:     "Free User",
+	})
+
+	mgr := &spyCancelBillingManager{
+		mockBillingManager: &mockBillingManager{cancelErr: billing.ErrNoActiveSubscription},
+	}
+	h := newAuthTestHandlerWithBilling(testDB, mgr)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set(middleware.UserIDKey, userID)
+	c.Request = httptest.NewRequest(http.MethodPost, "/auth/delete-account", strings.NewReader(`{"password":"Password123"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	h.DeleteAccount(c)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	if mgr.cancelCalls != 1 {
+		t.Fatalf("Cancel call count = %d, want 1", mgr.cancelCalls)
+	}
+
+	var scheduledAt *int64
+	if err := testDB.QueryRow(t.Context(), `SELECT deletion_requested_at FROM users WHERE id = $1`, userID).Scan(&scheduledAt); err != nil {
+		t.Fatalf("read deletion_requested_at: %v", err)
+	}
+	if scheduledAt == nil {
+		t.Fatal("expected deletion_requested_at to be set")
+	}
+}
+
+func TestDeleteAccount_AbortsWhenBillingCancelFails(t *testing.T) {
+	testDB := openAuthTestDB(t)
+	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
+		email:    "cancel-fails@example.com",
+		password: "Password123",
+		name:     "Failing Cancel",
+	})
+
+	transientErr := errors.New("upstream billing provider down")
+	mgr := &spyCancelBillingManager{
+		mockBillingManager: &mockBillingManager{cancelErr: transientErr},
+	}
+	h := newAuthTestHandlerWithBilling(testDB, mgr)
+	if _, err := h.issueTokens(&model.User{ID: userID}); err != nil {
+		t.Fatalf("issue tokens: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set(middleware.UserIDKey, userID)
+	c.Request = httptest.NewRequest(http.MethodPost, "/auth/delete-account", strings.NewReader(`{"password":"Password123"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	h.DeleteAccount(c)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d body=%s", w.Code, w.Body.String())
+	}
+	if mgr.cancelCalls != 1 {
+		t.Fatalf("Cancel call count = %d, want 1", mgr.cancelCalls)
+	}
+
+	var errResp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&errResp); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if errResp["error"] != "failed to cancel active subscription" {
+		t.Fatalf("error = %q, want %q", errResp["error"], "failed to cancel active subscription")
+	}
+	if strings.Contains(w.Body.String(), transientErr.Error()) {
+		t.Fatalf("response leaked internal billing error: %s", w.Body.String())
+	}
+
+	var scheduledAt *int64
+	var validAfter int64
+	if err := testDB.QueryRow(t.Context(), `SELECT deletion_requested_at, token_valid_after FROM users WHERE id = $1`, userID).Scan(&scheduledAt, &validAfter); err != nil {
+		t.Fatalf("read user state: %v", err)
+	}
+	if scheduledAt != nil {
+		t.Fatalf("expected deletion_requested_at to remain NULL, got %d", *scheduledAt)
+	}
+	if validAfter != 0 {
+		t.Fatalf("expected token_valid_after to remain 0, got %d", validAfter)
+	}
+
+	var refreshTokenCount int
+	if err := testDB.QueryRow(t.Context(), `SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $1`, userID).Scan(&refreshTokenCount); err != nil {
+		t.Fatalf("count refresh tokens: %v", err)
+	}
+	if refreshTokenCount != 1 {
+		t.Fatalf("refresh token count = %d, want 1", refreshTokenCount)
+	}
+}
+
 func TestLogoutRevokesAuthenticatedAccessWithoutCurrentRefreshToken(t *testing.T) {
 	testDB := openAuthTestDB(t)
 	userID := insertAuthTestUser(t, testDB, authTestUserSeed{
@@ -478,11 +662,31 @@ func insertAuthTestUser(t *testing.T, testDB *db.DB, seed authTestUserSeed) stri
 	return userID
 }
 
+type spyCancelBillingManager struct {
+	*mockBillingManager
+	cancelCalls      int
+	lastCancelUserID string
+	onCancel         func(ctx context.Context, userID string) error
+}
+
+func (m *spyCancelBillingManager) Cancel(ctx context.Context, userID string) error {
+	m.cancelCalls++
+	m.lastCancelUserID = userID
+	if m.onCancel != nil {
+		return m.onCancel(ctx, userID)
+	}
+	return m.mockBillingManager.Cancel(ctx, userID)
+}
+
 func newAuthTestHandler(testDB *db.DB) *AuthHandler {
+	return newAuthTestHandlerWithBilling(testDB, local.New(testDB))
+}
+
+func newAuthTestHandlerWithBilling(testDB *db.DB, bp billing.Provider) *AuthHandler {
 	return NewAuthHandler(
 		testDB,
 		"test-secret",
-		local.New(testDB),
+		bp,
 		captcha.New("", ""),
 		mailer.New(mailer.Config{}),
 		ratelimit.NewInMemoryLimiter(),

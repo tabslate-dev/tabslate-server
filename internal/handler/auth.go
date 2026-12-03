@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -835,6 +836,14 @@ func (h *AuthHandler) DeleteAccount(c *gin.Context) {
 				"scheduled_at": *deletionRequestedAt,
 				"executes_at":  executesAt,
 			})
+			return
+		}
+	}
+
+	if mgr, ok := h.billing.(billing.Manager); ok {
+		if err := mgr.Cancel(ctx, userID); err != nil && !errors.Is(err, billing.ErrNoActiveSubscription) {
+			log.Printf("auth: cancel active subscription on account deletion for %s: %v", userID, err)
+			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to cancel active subscription"})
 			return
 		}
 	}
